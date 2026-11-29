@@ -483,7 +483,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_face_gradient_diagnostics', 'refine_loss_gradient_diagnostics',
                         'refine_loss_gradient_interval', 'refine_loss_gradient_max_samples',
                         'stage1_fixed_policy', 'stage1_policy_views', 'stage1_policy_round_budget', 'stage1_policy_total_budget',
-                        'stage1_policy_start_step', 'stage1_refine_at_steps', 'stage1_full_report'}
+                        'stage1_policy_start_step', 'stage1_policy_allow_early_mesh', 'stage1_refine_at_steps', 'stage1_full_report'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource

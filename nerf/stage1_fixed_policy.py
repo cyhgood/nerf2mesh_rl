@@ -16,7 +16,10 @@ from nerf.stage0_initialization import sha256_file
 
 
 class FixedStage1Policy:
-    def __init__(self, model, path, views, round_budget, total_budget, saved=None, training_context=None):
+    def __init__(self, model, path, views, round_budget, total_budget, saved=None, training_context=None,
+                 allow_early_mesh=False):
+        if round_budget <= 0 or total_budget <= 0:
+            raise ValueError('Fixed policy budgets must be positive')
         trajectory = torch.load(path, map_location='cpu')
         config = trajectory.get('config', {})
         if not config.get('checkpoint_sha256') or not config.get('mesh_sha256'):
@@ -34,18 +37,22 @@ class FixedStage1Policy:
             raise ValueError('Policy trajectory lacks first training mesh or step; cannot validate early mesh compatibility')
         self.minimum_faces = int(first['faces_before'])
         self.minimum_step = max(0, int(first['global_step']) - int(config['steps']))
+        self.allow_early_mesh = bool(allow_early_mesh)
         self.identity = {'policy_path': os.path.abspath(path), 'policy_sha256': sha256_file(path),
                          'policy_training_checkpoint_sha256': config['checkpoint_sha256'],
                          'policy_training_mesh_sha256': config['mesh_sha256'],
                          'views': list(views), 'round_budget': int(round_budget), 'total_budget': int(total_budget),
                          'minimum_faces': self.minimum_faces, 'minimum_step': self.minimum_step,
-                         'candidate_settings': self.policy.candidate_settings, 'training_context': training_context}
+                         'candidate_settings': self.policy.candidate_settings, 'training_context': training_context,
+                         'early_mesh_experiment': self.allow_early_mesh}
         self.ema = {'ema': np.zeros(len(model.vertices), dtype=np.float64),
                     'seen': np.zeros(len(model.vertices), dtype=bool)}
         self.cumulative = 0
         self.events = []
         if saved is not None:
-            if saved.get('identity') != self.identity:
+            saved_identity = dict(saved.get('identity', {}))
+            saved_identity.setdefault('early_mesh_experiment', False)
+            if saved_identity != self.identity:
                 raise ValueError('Resumed fixed policy, budgets, views, or trajectory provenance do not match')
             self.ema = {'ema': np.asarray(saved['ema'], dtype=np.float64),
                         'seen': np.asarray(saved['seen'], dtype=bool)}
@@ -57,7 +64,7 @@ class FixedStage1Policy:
                 raise ValueError('Invalid resumed fixed-policy budget')
 
     def snapshot(self):
-        return {'identity': self.identity, 'ema': self.ema['ema'].copy(), 'seen': self.ema['seen'].copy(),
+        return {'identity': copy.deepcopy(self.identity), 'ema': self.ema['ema'].copy(), 'seen': self.ema['seen'].copy(),
                 'cumulative': self.cumulative, 'events': copy.deepcopy(self.events)}
 
     def update_ema(self, norms, step_succeeded):
@@ -66,7 +73,8 @@ class FixedStage1Policy:
     def refine(self, trainer, dataset):
         model = trainer.model
         count, vertex_count = len(model.triangles), len(model.vertices)
-        if trainer.global_step < self.minimum_step or count < self.minimum_faces:
+        below_training_range = trainer.global_step < self.minimum_step or count < self.minimum_faces
+        if below_training_range and not self.allow_early_mesh:
             raise ValueError('Policy cannot safely be applied to this early mesh: step {} / faces {}; '
                              'training trajectory starts at step {} / {} faces. Adjust refinement schedule '
                              'or train an early-mesh policy.'.format(trainer.global_step, count, self.minimum_step, self.minimum_faces))
@@ -101,6 +109,9 @@ class FixedStage1Policy:
         self.cumulative += added
         record = {'global_step': trainer.global_step, 'vertices_before': vertex_count, 'vertices_after': len(model.vertices),
                   'faces_before': count, 'faces_after': len(model.triangles), 'budget': budget,
+                  'early_mesh_experiment': self.allow_early_mesh, 'below_policy_training_range': below_training_range,
+                  'policy_training_step': self.minimum_step, 'policy_training_faces': self.minimum_faces,
+                  'application_step': trainer.global_step, 'application_faces': count,
                   'actual_added_faces': added, 'cumulative_added_faces': self.cumulative,
                   'requested_count': len(decisions.decision_order), 'candidate_count': len(candidates),
                   'ema_seen_vertices': int(self.ema['seen'].sum()), 'ema_initialization': 'zero values with unseen mask; updated from unscaled training gradients',

@@ -125,6 +125,7 @@ if __name__ == '__main__':
     parser.add_argument('--stage1_policy_round_budget', type=int, default=0, help='maximum added faces per policy refinement')
     parser.add_argument('--stage1_policy_total_budget', type=int, default=0, help='maximum added faces across full training')
     parser.add_argument('--stage1_policy_start_step', type=int, default=0, help='skip policy refinement events before this Stage 1 step')
+    parser.add_argument('--stage1_policy_allow_early_mesh', action='store_true', help='experimental: allow policy inference before its training step or face-count range')
     parser.add_argument('--stage1_refine_at_steps', type=int, nargs='+', default=None, help='explicit full-training topology update steps')
     parser.add_argument('--refine_experiment_steps', type=int, default=0, help='run a paired local refinement experiment for this many optimization steps')
     parser.add_argument('--refine_experiment_views', type=int, default=5, help='number of fixed validation views for the refinement experiment')
@@ -373,6 +374,7 @@ if __name__ == '__main__':
                                'metric_definition': 'mean per-image PSNR, torchmetrics SSIM, VGG LPIPS; model render on white background, color_space as configured',
                                'configuration': vars(opt),
                                'fixed_policy': trainer.fixed_stage1_policy.identity if trainer.fixed_stage1_policy is not None else None,
+                               'early_mesh_experiment': trainer.fixed_stage1_policy.allow_early_mesh if trainer.fixed_stage1_policy is not None else False,
                                'refinement_events': trainer.fixed_stage1_policy.events if trainer.fixed_stage1_policy is not None else None}
                     with open(os.path.join(opt.workspace, 'stage1_comparison_report.json'), 'w') as output:
                         json.dump(summary, output, indent=2, allow_nan=False)

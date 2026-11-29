@@ -626,6 +626,10 @@ class Trainer(object):
                                         'mesh_sha256': sha256_file(self.opt.mesh),
                                         'options': {key: value for key, value in vars(self.opt).items() if key != 'ckpt'}}
             saved_identity = getattr(self, '_pending_stage1_run_identity', None)
+            if saved_identity is not None:
+                saved_identity = dict(saved_identity)
+                saved_identity['options'] = dict(saved_identity['options'])
+                saved_identity['options'].setdefault('stage1_policy_allow_early_mesh', False)
             if self.global_step and saved_identity != self.stage1_run_identity:
                 raise ValueError('Stage 1 resume checkpoint does not match the initial files or run configuration')
         self.fixed_stage1_policy = None
@@ -650,11 +654,17 @@ class Trainer(object):
             try:
                 self.fixed_stage1_policy = FixedStage1Policy(self.model, self.opt.stage1_fixed_policy, views,
                     self.opt.stage1_policy_round_budget, self.opt.stage1_policy_total_budget,
-                    getattr(self, '_pending_fixed_policy_state', None), policy_context)
+                    getattr(self, '_pending_fixed_policy_state', None), policy_context,
+                    allow_early_mesh=getattr(self.opt, 'stage1_policy_allow_early_mesh', False))
             finally:
                 random.setstate(rng[0]); np.random.set_state(rng[1]); torch.set_rng_state(rng[2])
                 if rng[3] is not None:
                     torch.cuda.set_rng_state_all(rng[3])
+            self.log('[INFO] Fixed policy: early_mesh_experiment={}, policy_training_step={}, '
+                     'policy_training_faces={}, current_step={}, current_faces={}. '
+                     'Actual application step and face count are recorded at each refinement.'.format(
+                         self.fixed_stage1_policy.allow_early_mesh, self.fixed_stage1_policy.minimum_step,
+                         self.fixed_stage1_policy.minimum_faces, self.global_step, len(self.model.triangles)))
         if getattr(self, '_pending_training_rng', None) is not None:
             rng = self._pending_training_rng
             random.setstate(rng['python']); np.random.set_state(rng['numpy']); torch.set_rng_state(rng['torch'].cpu())
@@ -1154,23 +1164,8 @@ class Trainer(object):
 
             self.post_train_step() # for TV loss...
 
-            ema_norms = None
-            finite_step = True
-            old_scale = self.scaler.get_scale()
-            if self.fixed_stage1_policy is not None:
-                self.scaler.unscale_(self.optimizer)
-                gradient = self.model.vertices_offsets.grad
-                if gradient is not None:
-                    ema_norms = gradient.detach().norm(dim=-1).cpu().numpy().copy()
-                if not self.scaler.is_enabled():
-                    finite_step = all(torch.isfinite(p.grad).all().item() for group in self.optimizer.param_groups
-                                      for p in group['params'] if p.grad is not None)
-
             self.scaler.step(self.optimizer)
             self.scaler.update()
-
-            if self.fixed_stage1_policy is not None:
-                self.fixed_stage1_policy.update_ema(ema_norms, finite_step and self.scaler.get_scale() >= old_scale)
             
             if self.scheduler_update_every_step:
                 self.lr_scheduler.step()
@@ -1295,8 +1290,23 @@ class Trainer(object):
 
             self.post_train_step() # for TV loss...
 
+            ema_norms = None
+            finite_step = True
+            old_scale = self.scaler.get_scale()
+            if self.fixed_stage1_policy is not None:
+                self.scaler.unscale_(self.optimizer)
+                gradient = self.model.vertices_offsets.grad
+                if gradient is not None:
+                    ema_norms = gradient.detach().norm(dim=-1).cpu().numpy().copy()
+                if not self.scaler.is_enabled():
+                    finite_step = all(torch.isfinite(p.grad).all().item() for group in self.optimizer.param_groups
+                                      for p in group['params'] if p.grad is not None)
+
             self.scaler.step(self.optimizer)
             self.scaler.update()
+
+            if self.fixed_stage1_policy is not None:
+                self.fixed_stage1_policy.update_ema(ema_norms, finite_step and self.scaler.get_scale() >= old_scale)
 
             if self.scheduler_update_every_step:
                 self.lr_scheduler.step()
