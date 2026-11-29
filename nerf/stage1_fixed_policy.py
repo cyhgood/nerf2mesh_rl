@@ -83,6 +83,8 @@ class FixedStage1Policy:
         budget = min(self.identity['round_budget'], self.identity['total_budget'] - self.cumulative)
         if budget <= 0:
             return None
+        if self.events and trainer.global_step <= max(event['global_step'] for event in self.events):
+            raise ValueError('Refusing to repeat or reorder a committed fixed-policy refinement event')
         observations = _observe_silhouette(trainer, dataset, self.identity['views'], training_dataset=True, texture=True)
         trainer.model.train()
         sums, pixels, views = visibility_counts(observations, count)

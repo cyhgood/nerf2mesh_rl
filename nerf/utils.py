@@ -624,7 +624,8 @@ class Trainer(object):
             from nerf.stage0_initialization import sha256_file
             self.stage1_run_identity = {'stage0_sha256': sha256_file(self.opt.stage0_checkpoint),
                                         'mesh_sha256': sha256_file(self.opt.mesh),
-                                        'options': {key: value for key, value in vars(self.opt).items() if key != 'ckpt'}}
+                                        'options': {key: value for key, value in vars(self.opt).items()
+                                                    if key not in ('ckpt', 'stage1_resume_checkpoint')}}
             saved_identity = getattr(self, '_pending_stage1_run_identity', None)
             if saved_identity is not None:
                 saved_identity = dict(saved_identity)
@@ -1034,7 +1035,7 @@ class Trainer(object):
             self.writer = tensorboardX.SummaryWriter(os.path.join(self.workspace, "run", self.name))
 
         # mark untrained region (i.e., not covered by any camera from the training dataset)
-        if self.opt.mark_untrained:
+        if self.opt.mark_untrained and not (getattr(self.opt, 'stage1_resume_checkpoint', '') and self.global_step > 0):
             self.model.mark_untrained_grid(train_loader._data)
 
         start_t = time.time()

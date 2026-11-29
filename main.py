@@ -32,6 +32,7 @@ if __name__ == '__main__':
     parser.add_argument('--stage1_full_report', action='store_true', help='record full Stage 1 test metrics and provenance')
     parser.add_argument('--stage1_recovery_checkpoint', type=str, default='', help='completed Stage 1 checkpoint to evaluate and export without training')
     parser.add_argument('--stage1_recovery_output', type=str, default='', help='new output directory for recovery evaluation and export')
+    parser.add_argument('--stage1_resume_checkpoint', type=str, default='', help='resume interrupted full fixed-policy Stage 1 training with saved options')
     parser.add_argument('--fp16', action='store_true', help="use amp mixed precision training")#使用半精度，降低现存占用
 
     ### testing options 测试选项
@@ -197,6 +198,16 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+
+    if opt.stage1_resume_checkpoint:
+        if opt.stage1_recovery_checkpoint or opt.stage1_recovery_output:
+            parser.error('Training resume and evaluation-only recovery are mutually exclusive')
+        from nerf.stage1_resume import fixed_policy_resume_options
+        opt, resume_metadata = fixed_policy_resume_options(opt, opt.stage1_resume_checkpoint)
+        print('[INFO] Resuming fixed-policy Stage 1 checkpoint {} at step {}, committed refinement steps {}'.format(
+            opt.ckpt, resume_metadata['global_step'],
+            [event['global_step'] for event in resume_metadata['stage1_fixed_policy'].get('events', [])]))
+        del resume_metadata
 
     recovery_checkpoint = None
     if opt.stage1_recovery_checkpoint or opt.stage1_recovery_output:

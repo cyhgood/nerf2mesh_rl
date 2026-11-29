@@ -351,10 +351,28 @@ def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture
             if images.shape[-1] != 4:
                 raise ValueError('Multi-round silhouette rewards require ground-truth alpha images')
             target_alpha = images[..., 3].detach().cpu().numpy().reshape(-1).copy()
-            prediction, _, target, _ = trainer.eval_step(data)
+            # Invalidate both values before every view; a failed/incomplete render must
+            # never silently reuse the previous camera's raster or opacity.
+            trainer.model.refinement_alpha = None
+            trainer.model.triangles_errors_id = None
+            previous_capture = getattr(trainer.model, '_capture_refinement_observation', False)
+            trainer.model._capture_refinement_observation = True
+            try:
+                prediction, _, target, _ = trainer.eval_step(data)
+            finally:
+                trainer.model._capture_refinement_observation = previous_capture
+            h, w = data['H'], data['W']
+            opacity = trainer.model.refinement_alpha
+            face_ids = trainer.model.triangles_errors_id
+            if opacity is None or face_ids is None:
+                raise RuntimeError('Stage 1 observation render did not produce current-view alpha and triangle IDs')
+            if (tuple(prediction.shape) != (h, w, 3) or tuple(target.shape) != (h, w, 3) or
+                    opacity.numel() != h * w or face_ids.numel() != h * w or target_alpha.size != h * w):
+                raise ValueError('Stage 1 observation dimensions do not match view {}: RGB {}, target {}, alpha {}, face IDs {}, expected {}x{}'.format(
+                    view, tuple(prediction.shape), tuple(target.shape), tuple(opacity.shape), tuple(face_ids.shape), h, w))
             rgb = trainer.criterion(prediction, target).mean(-1).cpu().numpy().reshape(-1).copy()
-            alpha = trainer.model.refinement_alpha.cpu().numpy().reshape(-1).copy()
-            faces = trainer.model.triangles_errors_id.long().cpu().numpy().reshape(-1).copy()
+            alpha = opacity.detach().cpu().numpy().reshape(-1).copy()
+            faces = face_ids.detach().long().cpu().numpy().reshape(-1).copy()
             observation = (faces, rgb, np.abs(alpha - target_alpha), target_alpha, (data['H'], data['W']))
             if texture:
                 from nerf.refinement_texture import sobel_observation
@@ -484,7 +502,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_loss_gradient_interval', 'refine_loss_gradient_max_samples',
                         'stage1_fixed_policy', 'stage1_policy_views', 'stage1_policy_round_budget', 'stage1_policy_total_budget',
                         'stage1_policy_start_step', 'stage1_policy_allow_early_mesh', 'stage1_refine_at_steps', 'stage1_full_report',
-                        'stage1_recovery_checkpoint', 'stage1_recovery_output'}
+                        'stage1_recovery_checkpoint', 'stage1_recovery_output', 'stage1_resume_checkpoint'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource

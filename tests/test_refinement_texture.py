@@ -133,8 +133,12 @@ class TextureTest(unittest.TestCase):
                 return {'images': images.clone(), 'H': 5, 'W': 5}
         model = SimpleNamespace(eval=lambda: None, triangles_errors_id=self.face,
                                 refinement_alpha=self.alpha)
+        def eval_step(data):
+            model.triangles_errors_id = self.face.clone()
+            model.refinement_alpha = self.alpha.clone()
+            return self.pred, None, target, None
         trainer = SimpleNamespace(model=model, criterion=torch.nn.SmoothL1Loss(reduction='none'),
-                                  eval_step=lambda data: (self.pred, None, target, None))
+                                  eval_step=eval_step)
         training = _observe(trainer, Dataset(), [0], texture=True)[0]
         evaluation = _observe_silhouette(trainer, Dataset(), [0], texture=True)[0]
         for a, b in zip(training[-4:], evaluation[-4:]):
