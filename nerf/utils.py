@@ -591,7 +591,7 @@ class Trainer(object):
         if self.workspace is not None:
 
             # stage1 model will always first load stage0 best model
-            if self.opt.stage == 1:
+            if self.opt.stage == 1 and not getattr(self.opt, 'stage1_recovery_checkpoint', ''):
                 self.log("[INFO] Loading stage 0 model to init stage 1 ...")
                 if getattr(self.opt, 'stage0_checkpoint', ''):
                     from nerf.stage0_initialization import load_stage0_network
@@ -630,6 +630,8 @@ class Trainer(object):
                 saved_identity = dict(saved_identity)
                 saved_identity['options'] = dict(saved_identity['options'])
                 saved_identity['options'].setdefault('stage1_policy_allow_early_mesh', False)
+                saved_identity['options'].setdefault('stage1_recovery_checkpoint', '')
+                saved_identity['options'].setdefault('stage1_recovery_output', '')
             if self.global_step and saved_identity != self.stage1_run_identity:
                 raise ValueError('Stage 1 resume checkpoint does not match the initial files or run configuration')
         self.fixed_stage1_policy = None

@@ -16,8 +16,7 @@ import nvdiffrast.torch as dr
 
 import xatlas
 import matplotlib.pyplot as plt
-from sklearn.neighbors import NearestNeighbors
-from scipy.ndimage import binary_dilation, binary_erosion
+from nerf.uv_padding import pad_uv_features, quantize_uv_features
 
 from .utils import custom_meshgrid, plot_pointcloud
 from meshutils import *
@@ -116,10 +115,23 @@ class NeRFRenderer(nn.Module):#
             triangles = []
             v_cumsum = [0]
             f_cumsum = [0]
+            recovery_topology = None
+            if getattr(self.opt, 'stage1_recovery_checkpoint', ''):
+                from nerf.stage1_recovery import read_recovery_checkpoint
+                recovery_topology = read_recovery_checkpoint(self.opt.stage1_recovery_checkpoint)['stage1_topology']
+                if (len(recovery_topology['v_cumsum']) != self.cascade + 1 or
+                        len(recovery_topology['f_cumsum']) != self.cascade + 1):
+                    raise ValueError('Recovery mesh cascade count does not match the saved model configuration')
             for cas in range(self.cascade):
                 
                 _updated_mesh_path = os.path.join(self.opt.workspace, 'mesh_stage0', f'mesh_{cas}_updated.ply') if self.opt.mesh == '' else self.opt.mesh
-                if self.opt.mesh:
+                if recovery_topology is not None:
+                    start_v, end_v = map(int, recovery_topology['v_cumsum'][cas:cas + 2])
+                    start_f, end_f = map(int, recovery_topology['f_cumsum'][cas:cas + 2])
+                    mesh = trimesh.Trimesh(vertices=recovery_topology['vertices'][start_v:end_v].cpu().numpy(),
+                                           faces=recovery_topology['triangles'][start_f:end_f].cpu().numpy() - start_v,
+                                           process=False)
+                elif self.opt.mesh:
                     if not os.path.isfile(self.opt.mesh):
                         raise ValueError('Explicit Stage 1 input mesh does not exist: ' + self.opt.mesh)
                     mesh = trimesh.load(self.opt.mesh, force='mesh', skip_material=True, process=False)
@@ -443,30 +455,15 @@ class NeRFRenderer(nn.Module):#
             # quantize [0.0, 1.0] to [0, 255]
             #十、量化为8位纹理图
             feats = feats.cpu().numpy()
-            feats = (feats * 255).astype(np.uint8) [0,255]
+            feats = quantize_uv_features(feats)
 
             ### NN search as a queer antialiasing ...
             mask = mask.cpu().numpy()
 
             #十一、填充UV边界空间
             #1.膨胀得到待填充区域
-            inpaint_region = binary_dilation(mask, iterations=3)#对有效区域进行膨胀，得到网格边界附近的区域
-            inpaint_region[mask] = 0 #去掉原本已经有效的区域，只保留外部附近的空白区域
-
-            #2.获取有效区域边界 经过腐蚀后，只保留有效区域靠近边界的一圈像素 这些边界像素作为纹理填充的搜索源
-            search_region = mask.copy()
-            not_search_region = binary_erosion(search_region, iterations=2)
-            search_region[not_search_region] = 0
-
-            #3.获取坐标
-            search_coords = np.stack(np.nonzero(search_region), axis=-1) #可用于搜索的有效纹理坐标
-            inpaint_coords = np.stack(np.nonzero(inpaint_region), axis=-1) #需要填充的空白坐标
-
-            #4.最近邻填充 建立 KD-tree 为每个空白像素寻找最近的有效边界像素
-            knn = NearestNeighbors(n_neighbors=1, algorithm='kd_tree').fit(search_coords)
-            _, indices = knn.kneighbors(inpaint_coords)
-
-            feats[tuple(inpaint_coords.T)] = feats[tuple(search_coords[indices[:, 0]].T)]
+            feats, padding_stats = pad_uv_features(feats, mask)
+            print('[INFO] UV padding shapes: {}'.format(padding_stats))
             #使用最近有效像素的特征填充空白区域 这不是严格意义上的神经网络抗锯齿，而是利用最近邻搜索减少纹理边缘的黑缝和采样空洞
 
             # do ssaa after the NN search, in numpy
@@ -483,9 +480,11 @@ class NeRFRenderer(nn.Module):#
 
             #十四、保存两张纹理图
             #feat0：基础颜色/漫反射特征；
-            cv2.imwrite(os.path.join(path, f'feat0_{cas}.png'), feats0, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level])
+            if not cv2.imwrite(os.path.join(path, f'feat0_{cas}.png'), feats0, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level]):
+                raise OSError('Failed to write UV texture feat0_{}.png in {}'.format(cas, path))
             #feat1：用于高光或可见性计算的特征。
-            cv2.imwrite(os.path.join(path, f'feat1_{cas}.png'), feats1, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level])
+            if not cv2.imwrite(os.path.join(path, f'feat1_{cas}.png'), feats1, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level]):
+                raise OSError('Failed to write UV texture feat1_{}.png in {}'.format(cas, path))
 
             # save obj (v, vt, f /)
             #十五、创建OBJ和MTL文件

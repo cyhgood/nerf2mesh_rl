@@ -1,6 +1,7 @@
 import torch
 import argparse
 import math
+import os
 
 from nerf.gui import NeRFGUI
 from nerf.network import NeRFNetwork
@@ -29,6 +30,8 @@ if __name__ == '__main__':
     parser.add_argument('--ckpt', type=str, default='latest') #加载最近一次checkpoint --scratch 从当前阶段重新开始
     parser.add_argument('--stage0_checkpoint', type=str, default='', help='explicit Stage 0 network initialization for Stage 1; validates critical weights')
     parser.add_argument('--stage1_full_report', action='store_true', help='record full Stage 1 test metrics and provenance')
+    parser.add_argument('--stage1_recovery_checkpoint', type=str, default='', help='completed Stage 1 checkpoint to evaluate and export without training')
+    parser.add_argument('--stage1_recovery_output', type=str, default='', help='new output directory for recovery evaluation and export')
     parser.add_argument('--fp16', action='store_true', help="use amp mixed precision training")#使用半精度，降低现存占用
 
     ### testing options 测试选项
@@ -195,6 +198,16 @@ if __name__ == '__main__':
 
     opt = parser.parse_args()
 
+    recovery_checkpoint = None
+    if opt.stage1_recovery_checkpoint or opt.stage1_recovery_output:
+        if not opt.stage1_recovery_checkpoint or not opt.stage1_recovery_output:
+            parser.error('Recovery requires both --stage1_recovery_checkpoint and --stage1_recovery_output')
+        from nerf.stage1_recovery import read_recovery_checkpoint, recovery_options
+        recovery_path, recovery_output = opt.stage1_recovery_checkpoint, opt.stage1_recovery_output
+        recovery_checkpoint = read_recovery_checkpoint(recovery_path)
+        opt = recovery_options(opt, recovery_checkpoint, recovery_path, recovery_output)
+        os.makedirs(opt.workspace, exist_ok=False)
+
     if opt.stage1_full_report:
         import os
         if opt.stage != 1 or not opt.stage0_checkpoint or not opt.mesh:
@@ -275,6 +288,15 @@ if __name__ == '__main__':
     criterion = torch.nn.SmoothL1Loss(reduction='none')
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+    if recovery_checkpoint is not None:
+        from nerf.stage1_recovery import run_recovery_evaluation
+        trainer = Trainer('ngp', opt, model, device=device, workspace=opt.workspace,
+                          criterion=criterion, fp16=opt.fp16, use_checkpoint='scratch')
+        trainer.metrics = [PSNRMeter(), SSIMMeter(), LPIPSMeter(device=device)]
+        test_loader = NeRFDataset(opt, device=device, type='test').dataloader()
+        run_recovery_evaluation(trainer, recovery_checkpoint, opt.stage1_recovery_checkpoint, test_loader)
+        raise SystemExit(0)
     
     if opt.test:
         
