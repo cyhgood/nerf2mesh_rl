@@ -27,6 +27,8 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--stage', type=int, default=0, help="training stage") #0 1
     parser.add_argument('--ckpt', type=str, default='latest') #加载最近一次checkpoint --scratch 从当前阶段重新开始
+    parser.add_argument('--stage0_checkpoint', type=str, default='', help='explicit Stage 0 network initialization for Stage 1; validates critical weights')
+    parser.add_argument('--stage1_full_report', action='store_true', help='record full Stage 1 test metrics and provenance')
     parser.add_argument('--fp16', action='store_true', help="use amp mixed precision training")#使用半精度，降低现存占用
 
     ### testing options 测试选项
@@ -118,6 +120,12 @@ if __name__ == '__main__':
     parser.add_argument('--texture_size', type=int, default=4096, help="exported texture resolution")
     parser.add_argument('--refine', action='store_true', help="track face error and do subdivision")#开启自适应网格细化
     parser.add_argument('--refine_mode', choices=['original', 'local'], default='original', help='stage 1 topology refinement mode')
+    parser.add_argument('--stage1_fixed_policy', type=str, default='', help='categorical GNN trajectory for full Stage 1 training')
+    parser.add_argument('--stage1_policy_views', type=int, nargs='+', default=None, help='training-set view indices for fixed policy observations')
+    parser.add_argument('--stage1_policy_round_budget', type=int, default=0, help='maximum added faces per policy refinement')
+    parser.add_argument('--stage1_policy_total_budget', type=int, default=0, help='maximum added faces across full training')
+    parser.add_argument('--stage1_policy_start_step', type=int, default=0, help='skip policy refinement events before this Stage 1 step')
+    parser.add_argument('--stage1_refine_at_steps', type=int, nargs='+', default=None, help='explicit full-training topology update steps')
     parser.add_argument('--refine_experiment_steps', type=int, default=0, help='run a paired local refinement experiment for this many optimization steps')
     parser.add_argument('--refine_experiment_views', type=int, default=5, help='number of fixed validation views for the refinement experiment')
     parser.add_argument('--refine_selection_views', type=int, nargs='+', default=None, help='zero-based validation view indices for candidate selection')
@@ -186,6 +194,13 @@ if __name__ == '__main__':
 
     opt = parser.parse_args()
 
+    if opt.stage1_full_report:
+        import os
+        if opt.stage != 1 or not opt.stage0_checkpoint or not opt.mesh:
+            parser.error('--stage1_full_report requires --stage 1, --stage0_checkpoint and --mesh')
+        if opt.ckpt == 'scratch' and os.path.isdir(opt.workspace) and os.listdir(opt.workspace):
+            parser.error('Use a new empty workspace for a scratch full Stage 1 comparison')
+
     if opt.refine_loss_gradient_diagnostics and (opt.refine_loss_gradient_interval < 1 or opt.refine_loss_gradient_max_samples < 1):
         parser.error('Loss-gradient diagnostic interval and maximum samples must be positive')
 
@@ -245,6 +260,11 @@ if __name__ == '__main__':
     
     # convert ratio to steps
     opt.refine_steps = [int(round(x * opt.iters)) for x in opt.refine_steps_ratio]
+    if opt.stage1_refine_at_steps is not None:
+        if (opt.stage != 1 or len(set(opt.stage1_refine_at_steps)) != len(opt.stage1_refine_at_steps) or
+                any(step < 1 or step >= opt.iters for step in opt.stage1_refine_at_steps)):
+            parser.error('Stage 1 refinement steps must be unique and between 1 and iters-1')
+        opt.refine_steps = sorted(opt.stage1_refine_at_steps)
 
     seed_everything(opt.seed)
 
@@ -319,6 +339,8 @@ if __name__ == '__main__':
 
             trainer.metrics = [PSNRMeter(),]
             trainer.train(train_loader, valid_loader, max_epoch)
+            if opt.stage1_full_report and trainer.fixed_stage1_policy is not None and not trainer.fixed_stage1_policy.events:
+                raise RuntimeError('Training ended without any fixed-policy refinement event; check its start step and refinement schedule')
             
             # last validation
             trainer.metrics = [PSNRMeter(), SSIMMeter(), LPIPSMeter(device=device)]
@@ -329,10 +351,30 @@ if __name__ == '__main__':
             
             if test_loader.has_gt:
                 trainer.evaluate(test_loader) # blender has gt, so evaluate it.
+                test_metrics = getattr(trainer, 'last_evaluation_metrics', None)
             
             trainer.test(test_loader, write_video=True) # test and save video
             
             if opt.stage == 1:
                 trainer.export_stage1(resolution=opt.texture_size)
+                if opt.stage1_full_report:
+                    import json
+                    from nerf.stage0_initialization import sha256_file
+                    summary = {'stage0_checkpoint': os.path.abspath(opt.stage0_checkpoint),
+                               'stage0_sha256': sha256_file(opt.stage0_checkpoint),
+                               'initial_mesh': os.path.abspath(opt.mesh), 'initial_mesh_sha256': sha256_file(opt.mesh),
+                               'final_checkpoint': os.path.join(trainer.ckpt_path, trainer.stats['checkpoints'][-1]),
+                               'mesh': os.path.join(opt.workspace, 'mesh_stage1', 'mesh_0.obj'),
+                               'textures': [os.path.join(opt.workspace, 'mesh_stage1', 'feat{}_0.png'.format(i)) for i in (0, 1)],
+                               'faces': len(trainer.model.triangles), 'vertices': len(trainer.model.vertices),
+                               'training_seconds': trainer.training_seconds, 'training_steps': trainer.global_step,
+                               'test_image_count': len(test_loader._data.poses),
+                               'test_metrics': test_metrics if test_loader.has_gt else None,
+                               'metric_definition': 'mean per-image PSNR, torchmetrics SSIM, VGG LPIPS; model render on white background, color_space as configured',
+                               'configuration': vars(opt),
+                               'fixed_policy': trainer.fixed_stage1_policy.identity if trainer.fixed_stage1_policy is not None else None,
+                               'refinement_events': trainer.fixed_stage1_policy.events if trainer.fixed_stage1_policy is not None else None}
+                    with open(os.path.join(opt.workspace, 'stage1_comparison_report.json'), 'w') as output:
+                        json.dump(summary, output, indent=2, allow_nan=False)
             else:
                 trainer.save_mesh(resolution=opt.mcubes_reso, decimate_target=opt.decimate_target, dataset=train_loader._data if opt.mesh_visibility_culling else None)
