@@ -345,6 +345,50 @@ class MultiRoundTest(unittest.TestCase):
             self.assertEqual(cat_state['transitions'][0]['candidate_info']['candidate_mode'], 'hybrid')
             for key in cat_state['policy']:
                 torch.testing.assert_close(cat_state['policy'][key], cat_restored['policy'][key])
+            ppo_dirs = [os.path.join(directory, name) for name in ('ppo_full', 'ppo_open', 'ppo_resume')]
+            for path in ppo_dirs:
+                os.mkdir(path)
+            def ppo_trainer(path, resume='', rounds=2):
+                obj = categorical_trainer(path, resume, rounds)
+                obj.opt.refine_update_method = 'ppo'
+                obj.opt.refine_area_fraction = 1.
+                obj.opt.refine_texture_fraction = 0.
+                return obj
+            ppo_full = ppo_trainer(ppo_dirs[0])
+            refinement_multiround.run_multiround(ppo_full, Dataset(), Dataset(), [0], [1])
+            ppo_open = ppo_trainer(ppo_dirs[1], rounds=1)
+            refinement_multiround.run_multiround(ppo_open, Dataset(), Dataset(), [0], [1])
+            ppo_resumed = ppo_trainer(ppo_dirs[2], os.path.join(ppo_dirs[1], 'trajectory.pt'), 1)
+            refinement_multiround.run_multiround(ppo_resumed, Dataset(), Dataset(), [0], [1])
+            ppo_state = torch.load(os.path.join(ppo_dirs[0], 'trajectory.pt'), map_location='cpu')
+            ppo_restored = torch.load(os.path.join(ppo_dirs[2], 'trajectory.pt'), map_location='cpu')
+            self.assertEqual(len(ppo_state['ppo_history'][0]['epochs']), 3)
+            self.assertGreater(ppo_state['ppo_history'][0]['batch']['valid_actor_samples'], 0)
+            self.assertAlmostEqual(ppo_state['ppo_history'][0]['epochs'][0]['ratio_mean'], 1., places=5)
+            self.assertEqual(ppo_state['config']['ppo']['selection_view_dataset'], 'train')
+            from nerf.refinement_multibranch import load_trajectory_policy
+            actor_export = load_trajectory_policy(os.path.join(ppo_dirs[0], 'trajectory.pt'),
+                                                  ppo_state['config']['checkpoint_sha256'], ppo_state['config']['mesh_sha256'])
+            for key, value in actor_export.state_dict().items():
+                torch.testing.assert_close(value, ppo_state['policy'][key])
+            for key in ppo_state['policy']:
+                torch.testing.assert_close(ppo_state['policy'][key], ppo_restored['policy'][key])
+            for key in ppo_state['ppo_critic']:
+                torch.testing.assert_close(ppo_state['ppo_critic'][key], ppo_restored['ppo_critic'][key])
+            init_dir = os.path.join(directory, 'ppo_from_actor'); os.mkdir(init_dir)
+            from nerf.refinement_rl import file_sha256
+            actor_source = os.path.join(categorical_dirs[0], 'trajectory.pt')
+            actor_hash = file_sha256(actor_source)
+            initialized = ppo_trainer(init_dir, rounds=1)
+            initialized.opt.refine_ppo_init_actor = actor_source
+            initialized.opt.refine_area_fraction = .4
+            initialized.opt.refine_texture_fraction = .1
+            refinement_multiround.run_multiround(initialized, Dataset(), Dataset(), [0], [1])
+            init_state = torch.load(os.path.join(init_dir, 'trajectory.pt'), map_location='cpu')
+            self.assertEqual(init_state['config']['ppo']['actor_init_sha256'], actor_hash)
+            self.assertEqual(file_sha256(actor_source), actor_hash)
+            for key in cat_state['policy']:
+                torch.testing.assert_close(cat_state['policy'][key], init_state['policy'][key])
             bad_action = categorical_trainer(categorical_dirs[2], os.path.join(gnn_dir, 'trajectory.pt'), 1)
             with self.assertRaisesRegex(ValueError, 'Action distribution mismatch'):
                 refinement_multiround.run_multiround(bad_action, Dataset(), Dataset(), [0], [1])

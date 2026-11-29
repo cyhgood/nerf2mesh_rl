@@ -622,14 +622,19 @@ class Trainer(object):
         self.stage1_run_identity = None
         if getattr(self.opt, 'stage1_full_report', False):
             from nerf.stage0_initialization import sha256_file
+            non_training_options = ('ckpt', 'stage1_resume_checkpoint', 'refine_update_method', 'refine_ppo_clip',
+                                    'refine_ppo_epochs', 'refine_ppo_value_coef', 'refine_ppo_entropy_coef',
+                                    'refine_ppo_init_actor', 'refine_ppo_bootstrap_steps')
             self.stage1_run_identity = {'stage0_sha256': sha256_file(self.opt.stage0_checkpoint),
                                         'mesh_sha256': sha256_file(self.opt.mesh),
                                         'options': {key: value for key, value in vars(self.opt).items()
-                                                    if key not in ('ckpt', 'stage1_resume_checkpoint')}}
+                                                    if key not in non_training_options}}
             saved_identity = getattr(self, '_pending_stage1_run_identity', None)
             if saved_identity is not None:
                 saved_identity = dict(saved_identity)
                 saved_identity['options'] = dict(saved_identity['options'])
+                for key in non_training_options:
+                    saved_identity['options'].pop(key, None)
                 saved_identity['options'].setdefault('stage1_policy_allow_early_mesh', False)
                 saved_identity['options'].setdefault('stage1_recovery_checkpoint', '')
                 saved_identity['options'].setdefault('stage1_recovery_output', '')

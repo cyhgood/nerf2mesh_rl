@@ -334,6 +334,13 @@ def run_refinement_experiment(trainer, train_data, val_data):
             any(name not in current_state or not torch.equal(value.cpu(), current_state[name].cpu())
                 for name, value in checkpoint['model'].items())):
         raise ValueError('Stage 1 checkpoint was not loaded completely into the current model')
+    if getattr(opt, 'refine_update_method', 'policy_gradient') == 'ppo':
+        topology = checkpoint.get('stage1_topology')
+        if (topology is None or not torch.equal(topology['vertices'].cpu(), trainer.model.vertices.detach().cpu()) or
+                not torch.equal(topology['triangles'].cpu(), trainer.model.triangles.detach().cpu()) or
+                not np.array_equal(topology['v_cumsum'], trainer.model.v_cumsum) or
+                not np.array_equal(topology['f_cumsum'], trainer.model.f_cumsum)):
+            raise ValueError('PPO requires a Stage 1 checkpoint containing the exact current mesh topology; do not pair an unverified mesh')
     if not np.isfinite(trainer.model.vertices.detach().cpu().numpy()).all():
         raise ValueError('Input mesh contains non-finite vertex positions')
     if val_data.images is None or train_data.images is None:
@@ -345,6 +352,12 @@ def run_refinement_experiment(trainer, train_data, val_data):
     if not len(train_data.poses):
         raise ValueError('Training and validation datasets must contain views')
     os.makedirs(opt.refine_experiment_output, exist_ok=False)
+    if getattr(opt, 'refine_update_method', 'policy_gradient') == 'ppo':
+        if not opt.refine_multiround:
+            raise ValueError('PPO requires --refine_multiround')
+        from nerf.refinement_multiround import run_multiround
+        run_multiround(trainer, train_data, val_data, selection_views, evaluation_views)
+        return
     face_count = len(trainer.model.triangles)
     selection_observations = _observe(trainer, val_data, selection_views)
     before = _observe(trainer, val_data, evaluation_views)

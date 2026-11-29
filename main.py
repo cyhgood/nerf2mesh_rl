@@ -166,6 +166,13 @@ if __name__ == '__main__':
     parser.add_argument('--refine_area_fraction', type=float, default=0.4)
     parser.add_argument('--refine_texture_fraction', type=float, default=0.1)
     parser.add_argument('--refine_action_mode', choices=['bernoulli', 'categorical'], default='bernoulli')
+    parser.add_argument('--refine_update_method', choices=['policy_gradient', 'ppo'], default='policy_gradient')
+    parser.add_argument('--refine_ppo_clip', type=float, default=.2)
+    parser.add_argument('--refine_ppo_epochs', type=int, default=3)
+    parser.add_argument('--refine_ppo_value_coef', type=float, default=.5)
+    parser.add_argument('--refine_ppo_entropy_coef', type=float, default=.01)
+    parser.add_argument('--refine_ppo_init_actor', type=str, default='', help='categorical trajectory used only to initialize a new PPO actor')
+    parser.add_argument('--refine_ppo_bootstrap_steps', type=int, default=0, help='optimize Stage 1 from Stage 0 and initial mesh before PPO collection')
     parser.add_argument('--refine_rank_stop', action='store_true', help='include a learned categorical stop action')
     parser.add_argument('--refine_min_face_area', type=float, default=1e-12, help='minimum valid triangle area')
     parser.add_argument('--refine_gradient_ema_beta', type=float, default=0.9, help='vertex gradient EMA decay')
@@ -367,6 +374,10 @@ if __name__ == '__main__':
             valid_loader = NeRFDataset(opt, device=device, type='val').dataloader()
 
             if opt.refine_experiment_steps:
+                if getattr(opt, 'refine_ppo_bootstrap_steps', 0):
+                    from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
+                    run_ppo_bootstrap(trainer, train_loader._data, valid_loader._data)
+                    raise SystemExit(0)
                 from nerf.refinement_experiment import run_refinement_experiment
                 run_refinement_experiment(trainer, train_loader._data, valid_loader._data)
                 raise SystemExit(0)
