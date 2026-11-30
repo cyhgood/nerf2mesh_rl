@@ -314,6 +314,60 @@ class ShortComparisonTest(unittest.TestCase):
             for key in loo_state['policy']:
                 torch.testing.assert_close(loo_state['policy'][key], loo_resumed['policy'][key])
             torch.testing.assert_close(loo_state['vertices'], loo_resumed['vertices'])
+            fft_dir = os.path.join(root, 'fft_short')
+            fft = loo_trainer(fft_dir)
+            fft.opt.refine_texture_observation = 'fft'
+            fft.opt.refine_fft_cutoff = .08
+            fft.opt.refine_candidate_mode = 'area'
+            fft.opt.refine_ppo_init_actor = ''
+            with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=fake_train), \
+                 mock.patch('nerf.refinement_multiround._train_branch', side_effect=fake_train), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                run_ppo_bootstrap(fft, train, val)
+            fft_state = torch.load(os.path.join(fft_dir, 'trajectory.pt'), map_location='cpu')
+            from nerf.refinement_fft import FFT_FEATURE_VERSION, FFT_REWARD_VERSION
+            self.assertEqual(fft_state['config']['texture_feature_version'], FFT_FEATURE_VERSION)
+            self.assertEqual(fft_state['config']['reward_version'], FFT_REWARD_VERSION)
+            self.assertEqual(fft_state['config']['fft_config']['cutoff'], .08)
+            self.assertEqual(fft.global_step, 6000)
+            self.assertEqual(fft_state['config']['weights'][3], 0.)
+            self.assertEqual(fft_state['transitions'][-1]['policy_graph']['texture_feature_version'], FFT_FEATURE_VERSION)
+            self.assertTrue(all(not np.any(r['reward_components']['gradient']['valid'])
+                                for r in fft_state['history'] + fft_state['transitions']))
+            loaded_fft = load_trajectory_policy(os.path.join(fft_dir, 'trajectory.pt'),
+                fft_state['config']['checkpoint_sha256'], fft_state['config']['mesh_sha256'])
+            from nerf.refinement_gnn import RankedFFTFacePolicy
+            self.assertIsInstance(loaded_fft, RankedFFTFacePolicy)
+            fft_resume = loo_trainer(fft_dir, os.path.join(fft_dir, 'trajectory.pt'))
+            fft_resume.opt.refine_texture_observation = 'fft'
+            fft_resume.opt.refine_fft_cutoff = .08
+            fft_resume.opt.refine_candidate_mode = 'area'
+            fft_resume.opt.refine_ppo_init_actor = ''
+            with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=AssertionError('repeated bootstrap')), \
+                 mock.patch('nerf.refinement_multiround._train_branch', side_effect=AssertionError('repeated round')), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                run_ppo_bootstrap(fft_resume, train, val)
+            critic_fft_dir = os.path.join(root, 'critic_fft')
+            critic_fft = loo_trainer(critic_fft_dir)
+            critic_fft.opt.refine_ppo_baseline = 'critic'
+            critic_fft.opt.refine_texture_observation = 'fft'
+            critic_fft.opt.refine_candidate_mode = 'area'
+            critic_fft.opt.refine_ppo_init_actor = ''
+            with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=fake_train), \
+                 mock.patch('nerf.refinement_multiround._train_branch', side_effect=fake_train), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                run_ppo_bootstrap(critic_fft, train, val)
+            critic_fft_state = torch.load(os.path.join(critic_fft_dir, 'trajectory.pt'), map_location='cpu')
+            self.assertIn('ppo_critic', critic_fft_state)
+            self.assertTrue(all(len(batch['epochs']) == 2 for batch in critic_fft_state['ppo_history']))
+            bad_resume = loo_trainer(fft_dir, os.path.join(fft_dir, 'trajectory.pt'))
+            bad_resume.opt.refine_texture_observation = 'fft'
+            bad_resume.opt.refine_fft_cutoff = .1
+            bad_resume.opt.refine_candidate_mode = 'area'
+            bad_resume.opt.refine_ppo_init_actor = ''
+            with mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                with self.assertRaisesRegex(ValueError, 'configuration'):
+                    run_ppo_bootstrap(bad_resume, train, val)
 
 
 if __name__ == '__main__': unittest.main()

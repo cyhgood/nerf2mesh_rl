@@ -141,6 +141,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_face_budget', type=int, default=0, help='maximum actual added faces for each comparison branch')
     parser.add_argument('--refine_random_seeds', type=int, nargs='+', default=[0], help='random selection seeds for repeated comparisons')
     parser.add_argument('--refine_rl', action='store_true', help='run the Stage 1 policy-gradient refinement experiment')
+    parser.add_argument('--refine_texture_observation', choices=['sobel', 'fft'], default='sobel')
+    parser.add_argument('--refine_fft_cutoff', type=float, default=.08)
     parser.add_argument('--refine_policy', choices=['mlp', 'gnn'], default='mlp', help='multi-round shared policy architecture')
     parser.add_argument('--refine_rl_rounds', type=int, default=1, help='policy sampling and update rounds')
     parser.add_argument('--refine_rl_reward_views', type=int, nargs='+', default=None, help='validation view indices for training rewards; defaults to selection views')
@@ -241,6 +243,12 @@ if __name__ == '__main__':
         if opt.ckpt == 'scratch' and os.path.isdir(opt.workspace) and os.listdir(opt.workspace):
             parser.error('Use a new empty workspace for a scratch full Stage 1 comparison')
 
+    if opt.refine_texture_observation == 'fft':
+        if (opt.refine_update_method != 'ppo' or opt.refine_policy != 'gnn' or opt.refine_action_mode != 'categorical'
+                or opt.refine_candidate_mode != 'area' or opt.refine_candidate_fraction != .5
+                or opt.lambda_image_grad != 0 or opt.lambda_texture_weighted_grad != 0
+                or opt.refine_multiround_grad_weight != 0 or not 0 < opt.refine_fft_cutoff < math.sqrt(.5)):
+            parser.error('FFT mode requires categorical GNN PPO, area 0.5, zero gradient losses/reward and a valid FFT cutoff')
     if opt.refine_loss_gradient_diagnostics and (opt.refine_loss_gradient_interval < 1 or opt.refine_loss_gradient_max_samples < 1):
         parser.error('Loss-gradient diagnostic interval and maximum samples must be positive')
     if opt.refine_ppo_baseline != 'critic' and opt.refine_update_method != 'ppo':

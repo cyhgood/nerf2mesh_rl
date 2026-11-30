@@ -27,8 +27,15 @@ class FixedStage1Policy:
         self.policy = load_trajectory_policy(path, config['checkpoint_sha256'], config['mesh_sha256'])
         if not isinstance(self.policy, RankedTextureFacePolicy):
             raise ValueError('Full Stage 1 policy mode requires a categorical texture GNN trajectory')
-        if self.policy.candidate_settings['mode'] != 'hybrid':
-            raise ValueError('Full Stage 1 policy mode requires the trajectory hybrid candidate rule')
+        from nerf.refinement_gnn import RankedFFTFacePolicy
+        self.fft_mode = isinstance(self.policy, RankedFFTFacePolicy)
+        options = getattr(model, 'opt', None)
+        if self.fft_mode and (getattr(options, 'lambda_image_grad', 0.) != 0 or
+                              getattr(options, 'lambda_texture_weighted_grad', 0.) != 0):
+            raise ValueError('FFT fixed-policy training requires zero image-gradient losses')
+        expected_mode = 'area' if self.fft_mode else 'hybrid'
+        if self.policy.candidate_settings['mode'] != expected_mode or (self.fft_mode and self.policy.candidate_settings['fraction'] != .5):
+            raise ValueError('Fixed policy candidate rule does not match its feature version')
         records = trajectory.get('history', []) + trajectory.get('transitions', [])
         if not records:
             raise ValueError('Policy trajectory lacks mesh/step history; cannot validate early mesh compatibility')
@@ -85,19 +92,28 @@ class FixedStage1Policy:
             return None
         if self.events and trainer.global_step <= max(event['global_step'] for event in self.events):
             raise ValueError('Refusing to repeat or reorder a committed fixed-policy refinement event')
-        observations = _observe_silhouette(trainer, dataset, self.identity['views'], training_dataset=True, texture=True)
+        observations = _observe_silhouette(trainer, dataset, self.identity['views'], training_dataset=True,
+                                           texture=not self.fft_mode,
+                                           fft_cutoff=self.policy.fft_cutoff if self.fft_mode else None)
         trainer.model.train()
         sums, pixels, views = visibility_counts(observations, count)
-        _, texture_errors, texture_pixels = texture_face_sums(observations, count)
+        if self.fft_mode:
+            texture_errors = texture_pixels = None
+        else:
+            _, texture_errors, texture_pixels = texture_face_sums(observations, count)
         vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
         faces = model.triangles.cpu().numpy()
         settings = self.policy.candidate_settings
         graph, candidates, features, info = build_face_graph(
             vertices, faces, sums, pixels, views, len(self.identity['views']),
             self.ema['ema'], self.ema['seen'], budget, budget, settings['fraction'], settings['min_area'],
-            settings['self_loops'], candidate_mode='hybrid', area_fraction=settings['area_fraction'],
+            settings['self_loops'], candidate_mode=settings['mode'], area_fraction=settings['area_fraction'],
             texture_fraction=settings['texture_fraction'], texture_error_sum=texture_errors, texture_pixels=texture_pixels)
-        add_texture_features(graph, observations)
+        if self.fft_mode:
+            from nerf.refinement_fft import add_fft_features
+            add_fft_features(graph, observations, self.policy.fft_cutoff)
+        else:
+            add_texture_features(graph, observations)
         decisions = CategoricalFaceDecisions(self.policy, candidates, features, budget, policy_graph_state(graph),
                                              deterministic=True, allow_stop=self.policy.allow_stop)
         model.triangles_errors = torch.as_tensor(sums, dtype=torch.float32, device=model.vertices.device)

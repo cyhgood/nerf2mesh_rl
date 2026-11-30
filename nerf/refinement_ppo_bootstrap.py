@@ -21,6 +21,10 @@ def _validate_short_initialization(opt):
     from nerf.refinement_ppo import FaceValueGNN
     from nerf.refinement_texture import TEXTURE_FEATURE_VERSION
     actor_path = getattr(opt, 'refine_ppo_init_actor', '')
+    if not actor_path and getattr(opt, 'refine_texture_observation', 'sobel') == 'fft':
+        if getattr(opt, 'refine_ppo_init_critic', ''):
+            raise ValueError('FFT from-scratch run cannot initialize an unrelated critic')
+        return
     if not actor_path or not os.path.isfile(actor_path):
         raise ValueError('Short PPO requires an explicit existing actor initialization checkpoint')
     source = torch.load(actor_path, map_location='cpu')
@@ -31,6 +35,11 @@ def _validate_short_initialization(opt):
     cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     try:
         actor = load_trajectory_policy(actor_path, config['checkpoint_sha256'], config['mesh_sha256'])
+        from nerf.refinement_gnn import RankedFFTFacePolicy
+        if (getattr(opt, 'refine_texture_observation', 'sobel') == 'fft') != isinstance(actor, RankedFFTFacePolicy):
+            raise ValueError('FFT and Sobel actor versions cannot be mixed')
+        if isinstance(actor, RankedFFTFacePolicy) and actor.fft_cutoff != getattr(opt, 'refine_fft_cutoff', .08):
+            raise ValueError('FFT actor initialization cutoff mismatch')
         if not isinstance(actor, RankedTextureFacePolicy):
             raise ValueError('Short PPO requires a categorical texture GNN actor')
         expected = {'mode': getattr(opt, 'refine_candidate_mode', 'area'),
@@ -49,14 +58,22 @@ def _validate_short_initialization(opt):
         if critic_path:
             critic_source = torch.load(critic_path, map_location='cpu')
             critic_config = critic_source.get('config', {})
+            from nerf.refinement_fft import FFT_FEATURE_VERSION, FFT_POLICY_VERSION
+            fft_mode = getattr(opt, 'refine_texture_observation', 'sobel') == 'fft'
             if ('ppo_critic' not in critic_source or 'ppo' not in critic_config or
                     critic_config.get('feature_version') != FEATURE_VERSION or
-                    critic_config.get('texture_feature_version') != TEXTURE_FEATURE_VERSION or
-                    critic_config.get('policy_architecture') != RANK_POLICY_VERSION or
+                    critic_config.get('texture_feature_version') != (FFT_FEATURE_VERSION if fft_mode else TEXTURE_FEATURE_VERSION) or
+                    critic_config.get('policy_architecture') != (FFT_POLICY_VERSION if fft_mode else RANK_POLICY_VERSION) or
+                    (fft_mode and critic_config.get('fft_config', {}).get('cutoff') != getattr(opt, 'refine_fft_cutoff', .08)) or
                     critic_config['ppo'].get('critic_architecture', 'texture_face_value_gnn_budget_v1') != 'texture_face_value_gnn_budget_v1'):
                 raise ValueError('Short PPO critic source has incompatible graph features or architecture')
             try:
-                FaceValueGNN().load_state_dict(critic_source['ppo_critic'], strict=True)
+                if fft_mode:
+                    from nerf.refinement_ppo import FFTFaceValueGNN
+                    validator = FFTFaceValueGNN()
+                else:
+                    validator = FaceValueGNN()
+                validator.load_state_dict(critic_source['ppo_critic'], strict=True)
             except RuntimeError as error:
                 raise ValueError('Short PPO critic source has incompatible weights') from error
     finally:
@@ -218,6 +235,11 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
               'ppo_batch_count': len(state['ppo_history']),
               'ppo_actual_epoch_count': sum(len(item['epochs']) for item in state['ppo_history']),
               'ppo_batches_with_actor_samples': sum(item['batch']['valid_actor_samples'] > 0 for item in state['ppo_history']),
+              'texture_observation': {'feature_version': state['config'].get('texture_feature_version'),
+                                      'definition': state['config'].get('texture_definition'),
+                                      'fft_config': state['config'].get('fft_config'),
+                                      'reward_version': state['config'].get('reward_version'),
+                                      'note': 'FFT is a training-view mesh-face observation; image-gradient evaluation is reporting only'},
               'policy_initialization': state['config']['ppo'],
               'policy_initialization_mode': 'actor and optional critic weights only; new mesh, mesh optimizer and PPO optimizer',
               'training_sample_order': 'shared seeded 6000-index sequence'}

@@ -91,3 +91,11 @@ class RankedTextureFacePolicy(TextureFacePolicy):
 
     def stop_score(self, budget):
         return self.stop_head(torch.as_tensor(budget, dtype=torch.float32).reshape(1, 1)).reshape(())
+
+class RankedFFTFacePolicy(RankedTextureFacePolicy):
+    """Same sparse actor architecture with explicitly incompatible FFT semantics."""
+    def encode(self, graph):
+        from nerf.refinement_fft import FFT_FEATURE_VERSION
+        if graph.get('texture_feature_version') != FFT_FEATURE_VERSION or graph['node_features'].shape[1] != 13:
+            raise ValueError('FFT GNN requires FFT graph feature version; Sobel checkpoints are incompatible')
+        return SparseFacePolicy.encode(self, graph)
