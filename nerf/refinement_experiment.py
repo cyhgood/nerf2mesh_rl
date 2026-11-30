@@ -118,6 +118,9 @@ def _train_branch(trainer, dataset, indices, seed, vertex_state=None, ema_beta=0
     gradient_samples = []
     for step, index in enumerate(indices):
         trainer.global_step += 1
+        if getattr(getattr(trainer, 'opt', None), 'stage1_short_compare', False):
+            from nerf.stage1_short_comparison import seed_training_step
+            seed_training_step(trainer.opt.seed, trainer.global_step)
         trainer.optimizer.zero_grad()
         sample_gradients = (gradient_diagnostics is not None and
                             step % gradient_diagnostics['interval'] == 0 and

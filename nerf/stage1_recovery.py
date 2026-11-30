@@ -43,6 +43,7 @@ def recovery_options(opt, checkpoint, checkpoint_path, output_path):
     opt.stage1_recovery_checkpoint = os.path.abspath(checkpoint_path)
     opt.stage1_recovery_output = os.path.abspath(output_path)
     opt.stage1_full_report = False
+    opt.stage1_short_compare = False
     opt.stage1_fixed_policy = ''
     opt.stage0_checkpoint = ''
     opt.ckpt = 'scratch'

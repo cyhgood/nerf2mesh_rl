@@ -558,6 +558,8 @@ class Trainer(object):
         self.epoch = 0
         self.global_step = 0
         self.training_seconds = 0.0
+        self.short_refinement_events = []
+        self.short_refinement_seconds = 0.0
         self.local_step = 0
         self.stats = {
             "loss": [],
@@ -624,7 +626,7 @@ class Trainer(object):
             from nerf.stage0_initialization import sha256_file
             non_training_options = ('ckpt', 'stage1_resume_checkpoint', 'refine_update_method', 'refine_ppo_clip',
                                     'refine_ppo_epochs', 'refine_ppo_value_coef', 'refine_ppo_entropy_coef',
-                                    'refine_ppo_init_actor', 'refine_ppo_bootstrap_steps')
+                                    'refine_ppo_init_actor', 'refine_ppo_init_critic', 'refine_ppo_bootstrap_steps')
             self.stage1_run_identity = {'stage0_sha256': sha256_file(self.opt.stage0_checkpoint),
                                         'mesh_sha256': sha256_file(self.opt.mesh),
                                         'options': {key: value for key, value in vars(self.opt).items()
@@ -638,6 +640,7 @@ class Trainer(object):
                 saved_identity['options'].setdefault('stage1_policy_allow_early_mesh', False)
                 saved_identity['options'].setdefault('stage1_recovery_checkpoint', '')
                 saved_identity['options'].setdefault('stage1_recovery_output', '')
+                saved_identity['options'].setdefault('stage1_short_compare', False)
             if self.global_step and saved_identity != self.stage1_run_identity:
                 raise ValueError('Stage 1 resume checkpoint does not match the initial files or run configuration')
         self.fixed_stage1_policy = None
@@ -1040,11 +1043,16 @@ class Trainer(object):
             self.writer = tensorboardX.SummaryWriter(os.path.join(self.workspace, "run", self.name))
 
         # mark untrained region (i.e., not covered by any camera from the training dataset)
-        if self.opt.mark_untrained and not (getattr(self.opt, 'stage1_resume_checkpoint', '') and self.global_step > 0):
+        resumed_stage1 = (self.global_step > 0 and self.opt.stage == 1 and
+                          (getattr(self.opt, 'stage1_resume_checkpoint', '') or getattr(self.opt, 'stage1_full_report', False)))
+        if self.opt.mark_untrained and not resumed_stage1:
             self.model.mark_untrained_grid(train_loader._data)
 
         start_t = time.time()
         previous_training_seconds = self.training_seconds
+        if getattr(self.opt, 'stage1_short_compare', False):
+            self._short_training_start = start_t
+            self._short_training_previous = previous_training_seconds
         
         for epoch in range(self.epoch + 1, max_epochs + 1):
             self.epoch = epoch
@@ -1055,7 +1063,7 @@ class Trainer(object):
             if (self.epoch % self.save_interval == 0 or self.epoch == max_epochs) and self.workspace is not None and self.local_rank == 0:
                 self.save_checkpoint(full=True, best=False)
 
-            if self.epoch % self.eval_interval == 0:
+            if self.epoch % self.eval_interval == 0 and not getattr(self.opt, 'stage1_short_compare', False):
                 self.evaluate_one_epoch(valid_loader)
                 self.save_checkpoint(full=False, best=True)
 
@@ -1272,7 +1280,14 @@ class Trainer(object):
 
         self.local_step = 0
 
-        for data in loader:
+        if getattr(self.opt, 'stage1_short_compare', False):
+            from nerf.stage1_short_comparison import training_indices, SHORT_STEPS
+            indices = training_indices(self.opt.seed, len(loader._data.poses), self.global_step,
+                                       min(self.global_step + len(loader), SHORT_STEPS))
+            epoch_data = indices
+        else:
+            epoch_data = loader
+        for data in epoch_data:
             if getattr(self.opt, 'stage1_full_report', False) and self.global_step >= self.opt.iters:
                 break
             
@@ -1284,6 +1299,11 @@ class Trainer(object):
                     
             self.local_step += 1
             self.global_step += 1
+
+            if getattr(self.opt, 'stage1_short_compare', False):
+                from nerf.stage1_short_comparison import seed_training_step
+                seed_training_step(self.opt.seed, self.global_step)
+                data = loader._data.collate([data])
 
             self.optimizer.zero_grad()
 
@@ -1356,6 +1376,11 @@ class Trainer(object):
             if self.opt.stage == 1 and self.opt.refine and self.global_step in self.opt.refine_steps:
                 
                 self.log(f'[INFO] refine and decimate mesh at {self.global_step} step')
+                short_refine = getattr(self.opt, 'stage1_short_compare', False)
+                if short_refine:
+                    start_refinement = time.perf_counter()
+                    before_faces = len(self.model.triangles)
+                    before_vertices = len(self.model.vertices)
                 if self.fixed_stage1_policy is not None:
                     if self.global_step < self.opt.stage1_policy_start_step:
                         self.log('[INFO] fixed-policy refinement skipped before configured start step')
@@ -1375,9 +1400,27 @@ class Trainer(object):
                 if self.model.refinement_event is not None:
                     self.model.refinement_event['global_step'] = self.global_step
 
+                if short_refine:
+                    elapsed = time.perf_counter() - start_refinement
+                    self.short_refinement_seconds += elapsed
+                    self.short_refinement_events.append({'global_step': self.global_step,
+                        'faces_before': before_faces, 'faces_after': len(self.model.triangles),
+                        'vertices_before': before_vertices, 'vertices_after': len(self.model.vertices),
+                        'net_face_change': len(self.model.triangles) - before_faces,
+                        'actual_added_faces': record['actual_added_faces'] if self.fixed_stage1_policy is not None else None,
+                        'requested_count': record['requested_count'] if self.fixed_stage1_policy is not None else None,
+                        'refinement_seconds': elapsed})
+
                 # reinit optim since params changed.
                 self.optimizer = self.optimizer_fn(self.model)
                 self.lr_scheduler = self.lr_scheduler_fn(self.optimizer)
+                if short_refine:
+                    # Commit the new topology, policy/event state and fresh optimizer
+                    # together; do not let normal checkpoint rotation remove it.
+                    if hasattr(self, '_short_training_start'):
+                        self.training_seconds = self._short_training_previous + time.time() - self._short_training_start
+                    self.save_checkpoint(name='{}_ep{:04d}_step{:09d}'.format(self.name, self.epoch, self.global_step),
+                                         full=True, best=False, remove_old=False)
 
         if self.ema is not None:
             self.ema.update()
@@ -1530,6 +1573,9 @@ class Trainer(object):
         if self.opt.stage == 1:
             from nerf.stage1_topology_checkpoint import capture_topology
             state['stage1_topology'] = capture_topology(self.model)
+            if getattr(self.opt, 'stage1_short_compare', False):
+                state['short_refinement_events'] = self.short_refinement_events
+                state['short_refinement_seconds'] = self.short_refinement_seconds
             if getattr(self, 'fixed_stage1_policy', None) is not None:
                 state['stage1_fixed_policy'] = self.fixed_stage1_policy.snapshot()
             if getattr(self.opt, 'stage1_full_report', False):
@@ -1656,6 +1702,11 @@ class Trainer(object):
         self.epoch = checkpoint_dict['epoch']
         self.global_step = checkpoint_dict['global_step']
         self.training_seconds = float(checkpoint_dict.get('training_seconds', 0.0))
+        if getattr(self.opt, 'stage1_short_compare', False):
+            if 'short_refinement_events' not in checkpoint_dict or 'short_refinement_seconds' not in checkpoint_dict:
+                raise ValueError('Short comparison checkpoint lacks refinement history and timing')
+            self.short_refinement_events = checkpoint_dict['short_refinement_events']
+            self.short_refinement_seconds = float(checkpoint_dict['short_refinement_seconds'])
         self.log(f"[INFO] load at epoch {self.epoch}, global step {self.global_step}")
         
         if self.optimizer and 'optimizer' in checkpoint_dict:

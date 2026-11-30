@@ -30,6 +30,7 @@ if __name__ == '__main__':
     parser.add_argument('--ckpt', type=str, default='latest') #加载最近一次checkpoint --scratch 从当前阶段重新开始
     parser.add_argument('--stage0_checkpoint', type=str, default='', help='explicit Stage 0 network initialization for Stage 1; validates critical weights')
     parser.add_argument('--stage1_full_report', action='store_true', help='record full Stage 1 test metrics and provenance')
+    parser.add_argument('--stage1_short_compare', action='store_true', help='run the opt-in 6000-step validation-only comparison schedule')
     parser.add_argument('--stage1_recovery_checkpoint', type=str, default='', help='completed Stage 1 checkpoint to evaluate and export without training')
     parser.add_argument('--stage1_recovery_output', type=str, default='', help='new output directory for recovery evaluation and export')
     parser.add_argument('--stage1_resume_checkpoint', type=str, default='', help='resume interrupted full fixed-policy Stage 1 training with saved options')
@@ -172,6 +173,7 @@ if __name__ == '__main__':
     parser.add_argument('--refine_ppo_value_coef', type=float, default=.5)
     parser.add_argument('--refine_ppo_entropy_coef', type=float, default=.01)
     parser.add_argument('--refine_ppo_init_actor', type=str, default='', help='categorical trajectory used only to initialize a new PPO actor')
+    parser.add_argument('--refine_ppo_init_critic', type=str, default='', help='initialize only PPO critic weights from a PPO trajectory')
     parser.add_argument('--refine_ppo_bootstrap_steps', type=int, default=0, help='optimize Stage 1 from Stage 0 and initial mesh before PPO collection')
     parser.add_argument('--refine_rank_stop', action='store_true', help='include a learned categorical stop action')
     parser.add_argument('--refine_min_face_area', type=float, default=1e-12, help='minimum valid triangle area')
@@ -206,6 +208,10 @@ if __name__ == '__main__':
 
     opt = parser.parse_args()
 
+    if (opt.stage1_short_compare and opt.refine_update_method == 'ppo' and not opt.refine_multiround_resume
+            and os.path.isdir(opt.workspace) and os.listdir(opt.workspace)):
+        parser.error('Use a new empty workspace for a new short PPO comparison')
+
     if opt.stage1_resume_checkpoint:
         if opt.stage1_recovery_checkpoint or opt.stage1_recovery_output:
             parser.error('Training resume and evaluation-only recovery are mutually exclusive')
@@ -235,6 +241,8 @@ if __name__ == '__main__':
 
     if opt.refine_loss_gradient_diagnostics and (opt.refine_loss_gradient_interval < 1 or opt.refine_loss_gradient_max_samples < 1):
         parser.error('Loss-gradient diagnostic interval and maximum samples must be positive')
+    if opt.refine_ppo_init_critic and opt.refine_update_method != 'ppo':
+        parser.error('--refine_ppo_init_critic requires --refine_update_method ppo')
 
     if not math.isfinite(opt.lambda_image_grad) or opt.lambda_image_grad < 0:
         parser.error('--lambda_image_grad must be finite and nonnegative')
@@ -297,6 +305,22 @@ if __name__ == '__main__':
                 any(step < 1 or step >= opt.iters for step in opt.stage1_refine_at_steps)):
             parser.error('Stage 1 refinement steps must be unique and between 1 and iters-1')
         opt.refine_steps = sorted(opt.stage1_refine_at_steps)
+    if opt.stage1_short_compare:
+        from nerf.stage1_short_comparison import REFINEMENT_STEPS
+        if (opt.stage != 1 or opt.iters != 6000 or tuple(opt.refine_steps) != REFINEMENT_STEPS or
+                opt.train_split != 'train' or not opt.refine):
+            parser.error('Short comparison requires Stage 1, train split, 6000 steps and refinement at 1000,1500,...,4500')
+        if opt.refine_update_method == 'ppo':
+            if (opt.refine_ppo_bootstrap_steps != 1000 or opt.refine_experiment_steps != 500 or
+                    opt.refine_multiround_horizon != 2 or opt.refine_multiround_rounds != 2 or
+                    opt.refine_ppo_epochs != 2 or opt.refine_face_budget != 750 or
+                    opt.refine_gradient_ema_warmup_steps != 0):
+                parser.error('Short PPO requires 1000 bootstrap steps, 500-step rounds, horizon/rounds/epochs 2, budget 750 and no extra EMA warmup')
+        elif not opt.stage1_full_report:
+            parser.error('Original and fixed-policy short runs require --stage1_full_report')
+        elif opt.stage1_fixed_policy and (opt.stage1_policy_round_budget != 750 or opt.stage1_policy_total_budget != 6000 or
+                                          opt.stage1_policy_start_step > 1000):
+            parser.error('Short fixed policy requires round budget 750, total budget 6000 and start step <= 1000')
 
     seed_everything(opt.seed)
 
@@ -365,6 +389,10 @@ if __name__ == '__main__':
         scheduler = lambda optimizer: optim.lr_scheduler.LambdaLR(optimizer, lambda iter: 0.1 ** min(iter / opt.iters, 1))
 
         trainer = Trainer('ngp', opt, model, device=device, workspace=opt.workspace, optimizer=optimizer, criterion=criterion, ema_decay=0.95 if opt.stage == 0 else None, fp16=opt.fp16, lr_scheduler=scheduler, scheduler_update_every_step=True, use_checkpoint=opt.ckpt, eval_interval=eval_interval, save_interval=save_interval)
+        if opt.stage1_short_compare and trainer.global_step > 0:
+            # A milestone checkpoint can be inside an epoch; continue from its
+            # global sample index rather than dropping the remainder.
+            max_epoch = trainer.epoch + int(np.ceil(max(opt.iters - trainer.global_step, 0) / len(train_loader)))
 
         if opt.gui:
             gui = NeRFGUI(opt, trainer, train_loader)
@@ -390,6 +418,38 @@ if __name__ == '__main__':
             # last validation
             trainer.metrics = [PSNRMeter(), SSIMMeter(), LPIPSMeter(device=device)]
             trainer.evaluate(valid_loader)
+
+            if opt.stage1_short_compare:
+                import json
+                from nerf.stage0_initialization import sha256_file
+                from nerf.stage1_short_comparison import INSPIRATION, REFINEMENT_STEPS, PER_ROUND_BUDGET, TOTAL_BUDGET
+                if [event['global_step'] for event in trainer.short_refinement_events] != list(REFINEMENT_STEPS):
+                    raise ValueError('Short comparison refinement history does not match the requested schedule')
+                if trainer.fixed_stage1_policy is not None and (
+                        any(event['actual_added_faces'] > PER_ROUND_BUDGET for event in trainer.short_refinement_events) or
+                        sum(event['actual_added_faces'] for event in trainer.short_refinement_events) > TOTAL_BUDGET):
+                    raise ValueError('Short fixed-policy refinement exceeded its actual added-face budget')
+                report = {'method': 'fixed_gnn' if trainer.fixed_stage1_policy is not None else 'original',
+                          'description': INSPIRATION, 'training_steps': trainer.global_step,
+                          'stage0_checkpoint': os.path.abspath(opt.stage0_checkpoint),
+                          'stage0_sha256': sha256_file(opt.stage0_checkpoint),
+                          'initial_mesh': os.path.abspath(opt.mesh), 'initial_mesh_sha256': sha256_file(opt.mesh),
+                          'checkpoint': os.path.join(trainer.ckpt_path, trainer.stats['checkpoints'][-1]),
+                          'validation_image_count': len(valid_loader._data.poses),
+                          'validation_metrics': trainer.last_evaluation_metrics,
+                          'metric_definition': 'mean per-image PSNR, torchmetrics SSIM and VGG LPIPS; white background; validation split',
+                          'faces': len(trainer.model.triangles), 'vertices': len(trainer.model.vertices),
+                          'training_seconds': trainer.training_seconds,
+                          'refinement_seconds': trainer.short_refinement_seconds,
+                          'policy_seconds': trainer.short_refinement_seconds if trainer.fixed_stage1_policy is not None else 0.,
+                          'policy_timing_definition': 'whole selection, topology update and event logging, not policy forward alone',
+                          'refinement_events': trainer.short_refinement_events,
+                          'fixed_policy': trainer.fixed_stage1_policy.identity if trainer.fixed_stage1_policy is not None else None,
+                          'configuration': vars(opt), 'training_sample_order': 'shared seeded 6000-index sequence'}
+                with open(os.path.join(opt.workspace, 'short_stage1_report.json'), 'w') as output:
+                    json.dump(report, output, indent=2, allow_nan=False)
+                trainer.log('[INFO] Short comparison report saved; test split was not used')
+                raise SystemExit(0)
 
             # also test
             test_loader = NeRFDataset(opt, device=device, type='test').dataloader()

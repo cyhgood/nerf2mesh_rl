@@ -46,6 +46,15 @@ class TopologyCheckpointTest(unittest.TestCase):
             self.assertIs(second.optimizer.param_groups[0]['params'][0], second.model.vertices_offsets)
             torch.testing.assert_close(second.optimizer.state[second.model.vertices_offsets]['exp_avg'],
                                        first.optimizer.state[first.model.vertices_offsets]['exp_avg'])
+            first.opt.stage1_short_compare = True
+            first.short_refinement_events = [{'global_step': 1, 'faces_before': 1, 'faces_after': 2}]
+            first.short_refinement_seconds = .25
+            save(first, name='short_snapshot', full=True)
+            short_resumed = make(3)
+            short_resumed.opt.stage1_short_compare = True
+            load(short_resumed, os.path.join(root, 'short_snapshot.pth'))
+            self.assertEqual(short_resumed.short_refinement_events, first.short_refinement_events)
+            self.assertEqual(short_resumed.short_refinement_seconds, .25)
 
     def test_round_trip_and_corruption(self):
         model = SimpleNamespace(vertices=torch.tensor([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]),

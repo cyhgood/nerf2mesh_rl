@@ -51,6 +51,7 @@ class RecoveryTest(unittest.TestCase):
                 self.assertEqual(opt.workspace, output)
                 self.assertEqual(opt.stage1_fixed_policy, '')
                 self.assertFalse(opt.stage1_full_report)
+                self.assertFalse(opt.stage1_short_compare)
                 class Trainer:
                     def __init__(self):
                         self.model = Model(3); self.device = torch.device('cpu')

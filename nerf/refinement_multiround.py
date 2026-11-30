@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import random
+import time
 
 import numpy as np
 import torch
@@ -440,6 +441,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     action_mode = getattr(opt, 'refine_action_mode', 'bernoulli')
     update_method = getattr(opt, 'refine_update_method', 'policy_gradient')
     ppo_enabled = update_method == 'ppo'
+    short_comparison = getattr(opt, 'stage1_short_compare', False)
     ppo_clip = getattr(opt, 'refine_ppo_clip', .2)
     ppo_epochs = getattr(opt, 'refine_ppo_epochs', 3)
     ppo_value_coef = getattr(opt, 'refine_ppo_value_coef', .5)
@@ -522,15 +524,23 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
               'lineage_missing_rule': 'renormalize positive-area valid children; otherwise retain valid local reward'}
     if ppo_enabled:
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
+        critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
         config['ppo'] = {'clip': ppo_clip, 'epochs': ppo_epochs, 'value_coef': ppo_value_coef,
                          'entropy_coef': ppo_entropy_coef,
                          'actor_init': os.path.abspath(init_path) if init_path else None,
                          'actor_init_sha256': file_sha256(init_path) if init_path else None,
+                         'critic_init': os.path.abspath(critic_init_path) if critic_init_path else None,
+                         'critic_init_sha256': file_sha256(critic_init_path) if critic_init_path else None,
                          'selection_view_dataset': 'train', 'reward_view_dataset': 'train',
                          'critic': 'separate two-layer face GNN; budget at each face decision, initial budget for unrequested faces',
+                         'critic_architecture': 'texture_face_value_gnn_budget_v1',
                          'advantage': 'finite requester lineage return plus valid passive-neighbor returns minus corresponding critic values; normalize valid decisions only',
                          'credit': 'approximate requester return plus valid passive-neighbor returns; rejected and stop actions have no fabricated advantage',
                          'replay': 'stochastic categorical conditional probability using exact remaining candidates and budget'}
+    if short_comparison:
+        from nerf.stage1_short_comparison import REFINEMENT_STEPS, TOTAL_BUDGET, INSPIRATION
+        config['short_comparison'] = {'schedule': list(REFINEMENT_STEPS), 'total_budget': TOTAL_BUDGET,
+                                      'final_step': 6000, 'description': INSPIRATION}
     excluded_options = {'refine_experiment_output', 'refine_multiround_resume', 'refine_multiround_rounds',
                         'refine_multiround_horizon', 'refine_silhouette_radius', 'refine_multibranch_compare_policy',
                         'refine_face_gradient_diagnostics', 'refine_loss_gradient_diagnostics',
@@ -539,7 +549,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'stage1_policy_start_step', 'stage1_policy_allow_early_mesh', 'stage1_refine_at_steps', 'stage1_full_report',
                         'stage1_recovery_checkpoint', 'stage1_recovery_output', 'stage1_resume_checkpoint',
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
-                        'refine_ppo_entropy_coef', 'refine_ppo_init_actor', 'refine_ppo_bootstrap_steps'}
+                        'refine_ppo_entropy_coef', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
+                        'refine_ppo_bootstrap_steps', 'stage1_short_compare'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource
@@ -570,6 +581,21 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             if any(initial.candidate_settings[key] != value for key, value in expected_settings.items()):
                 raise ValueError('PPO actor source candidate/graph feature settings differ from this run')
             policy.load_state_dict(initial.state_dict(), strict=True)
+        critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
+        if critic_init_path and not opt.refine_multiround_resume:
+            critic_source = torch.load(critic_init_path, map_location='cpu')
+            if ('ppo_critic' not in critic_source or 'ppo' not in critic_source.get('config', {})):
+                raise ValueError('PPO critic initialization requires a PPO trajectory containing critic weights')
+            critic_config = critic_source['config']
+            if (critic_config.get('feature_version') != FEATURE_VERSION or
+                    critic_config.get('texture_feature_version') != TEXTURE_FEATURE_VERSION or
+                    critic_config.get('policy_architecture') != RANK_POLICY_VERSION or
+                    critic_config['ppo'].get('critic_architecture', 'texture_face_value_gnn_budget_v1') != 'texture_face_value_gnn_budget_v1'):
+                raise ValueError('PPO critic source has incompatible graph features or architecture')
+            try:
+                critic.load_state_dict(critic_source['ppo_critic'], strict=True)
+            except RuntimeError as error:
+                raise ValueError('PPO critic source has an incompatible architecture') from error
     optimizer = torch.optim.Adam(list(policy.parameters()) + (list(critic.parameters()) if critic is not None else []), lr=opt.refine_rl_lr)
     generator = torch.Generator().manual_seed(opt.seed)
     transitions = []
@@ -578,6 +604,12 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     completed = False
     vertex_state = {'ema': np.zeros(len(model.vertices), dtype=np.float64),
                     'seen': np.zeros(len(model.vertices), dtype=bool)}
+    if short_comparison and not opt.refine_multiround_resume:
+        initial_ema = getattr(trainer, '_ppo_bootstrap_vertex_state', None)
+        if initial_ema is None or len(initial_ema['ema']) != len(model.vertices) or len(initial_ema['seen']) != len(model.vertices):
+            raise ValueError('Short PPO requires the vertex EMA captured during the 1000-step bootstrap')
+        vertex_state = {'ema': np.asarray(initial_ema['ema'], dtype=np.float64).copy(),
+                        'seen': np.asarray(initial_ema['seen'], dtype=bool).copy()}
     vertex_mapping = np.repeat(np.arange(len(model.vertices))[:, None], 2, axis=1)
     ema_initialization = 'zero_initial_mesh'
     ema_warmup = None
@@ -586,6 +618,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         saved = torch.load(opt.refine_multiround_resume, map_location='cpu')
         old_config = dict(saved['config'])
         requested_config = dict(config)
+        if ppo_enabled and 'ppo' in old_config:
+            old_config['ppo'] = dict(old_config['ppo'])
+            old_config['ppo'].setdefault('critic_init', None)
+            old_config['ppo'].setdefault('critic_init_sha256', None)
+            old_config['ppo'].setdefault('critic_architecture', 'texture_face_value_gnn_budget_v1')
         old_action_mode = old_config.pop('action_mode', 'bernoulli')
         old_stop = old_config.pop('allow_stop', False)
         requested_config.pop('action_mode')
@@ -806,21 +843,44 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             state['ppo_rng_state'] = {'python': random.getstate(), 'numpy': np.random.get_state(),
                                       'torch': torch.get_rng_state(),
                                       'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+        if short_comparison:
+            state['short_elapsed_seconds'] = trainer._short_seconds_before + time.perf_counter() - trainer._short_start
         _save(os.path.join(opt.refine_experiment_output, 'trajectory.pt'), state)
+
+    if short_comparison and completed and len(history) == 8:
+        if trainer.global_step != 6000:
+            raise ValueError('Completed short PPO checkpoint does not end at step 6000')
+        snapshot(True)
+        trainer.log('[INFO] Short PPO trajectory already completed; preparing validation report')
+        return
 
     opt.refine = False
     if not opt.refine_multiround_resume:
-        ema_warmup = _warmup_vertex_ema(trainer, train_data, vertex_state, warmup_steps, ema_beta, opt.seed)
-        ema_initialization = 'zero_initial_mesh_then_warmup' if warmup_steps else 'zero_initial_mesh'
+        if short_comparison:
+            ema_warmup = {'method': 'captured_during_stage1_bootstrap', 'steps': 1000}
+            ema_initialization = 'zero_with_missing_mask_then_1000_training_steps'
+        else:
+            ema_warmup = _warmup_vertex_ema(trainer, train_data, vertex_state, warmup_steps, ema_beta, opt.seed)
+            ema_initialization = 'zero_initial_mesh_then_warmup' if warmup_steps else 'zero_initial_mesh'
     target_round = min(horizon, len(transitions) + opt.refine_multiround_rounds)
     for t in range(len(transitions), target_round):
+        global_round = len(history) + t
+        if short_comparison:
+            from nerf.stage1_short_comparison import next_round_steps
+            round_train_steps = next_round_steps(global_round, trainer.global_step)
+        else:
+            round_train_steps = opt.refine_experiment_steps
+        policy_start = time.perf_counter() if short_comparison else None
         count = len(model.triangles)
         use_texture = policy_type == 'gnn' or candidate_mode == 'hybrid'
         observe_gradient_reward = use_texture or weights[3] > 0
         selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture)
                      if ppo_enabled else _observe(trainer, val_data, selection_views, texture=use_texture))
+        selection_observation_seconds = time.perf_counter() - policy_start if short_comparison else 0.
         before = _observe_silhouette(trainer, train_data, reward_views, training_dataset=True, texture=observe_gradient_reward)
-        evaluation_before = _observe_silhouette(trainer, val_data, evaluation_views)
+        evaluation_before = None if short_comparison else _observe_silhouette(trainer, val_data, evaluation_views)
+        if short_comparison:
+            policy_start = time.perf_counter()
         sums, observations, view_counts = visibility_counts(selection, count)
         texture_sum = texture_pixels = None
         if candidate_mode == 'hybrid':
@@ -860,18 +920,22 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                      SequentialFaceDecisions(policy, visible, features, opt.refine_face_budget, generator=generator, graph=graph_state))
         model.refine_and_decimate(export_mesh=False, candidate_order=visible,
                                   max_added_faces=opt.refine_face_budget, decision_fn=decisions)
+        selection_seconds = selection_observation_seconds + time.perf_counter() - policy_start if short_comparison else None
         event = copy.deepcopy(model.refinement_event)
         considered_count = event['considered_count']
         actions = decisions.actions
         parents = model.parent_face_id.cpu().numpy().copy()
-        if len(model.triangles) - count != event['added_faces']:
+        if len(model.triangles) - count != event['added_faces'] or event['added_faces'] > opt.refine_face_budget:
             raise RuntimeError('Mesh change does not match recorded face budget')
         vertex_state['ema'], vertex_state['seen'], vertex_mapping = remap_vertex_ema(
             vertex_state['ema'], vertex_state['seen'], event, len(model.vertices))
         costs = edge_costs(event, count)
-        global_round = len(history) + t
         step_seed = (opt.seed + global_round) % (2 ** 32)
-        indices = np.random.RandomState(step_seed).choice(len(train_data.poses), opt.refine_experiment_steps).tolist()
+        if short_comparison:
+            from nerf.stage1_short_comparison import training_indices
+            indices = training_indices(opt.seed, len(train_data.poses), trainer.global_step, trainer.global_step + round_train_steps)
+        else:
+            indices = np.random.RandomState(step_seed).choice(len(train_data.poses), round_train_steps).tolist()
         training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta)
         if graph_files is not None:
             updated_selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture)
@@ -891,7 +955,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             updated_graph['metadata']['policy'] = 'shared ' + policy_type + ' policy'
             save_face_graph(graph_files['after'], updated_graph, parents)
         after = _observe_silhouette(trainer, train_data, reward_views, training_dataset=True, texture=observe_gradient_reward)
-        evaluation_after = _observe_silhouette(trainer, val_data, evaluation_views)
+        evaluation_after = None if short_comparison else _observe_silhouette(trainer, val_data, evaluation_views)
         pixel_counts, rgb_before, rgb_after = _region_stats(before, after, count, 1)
         sil_counts, sil_before, sil_after = _region_stats(before, after, count, 2, radius)
         if observe_gradient_reward:
@@ -908,20 +972,23 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                  sil_counts, sil_before, sil_after, grad_counts, grad_before, grad_after)
         child_vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
         child_areas = _areas(child_vertices, model.triangles.cpu().numpy())
-        _, eval_rgb_before, eval_rgb_after = _region_stats(evaluation_before, evaluation_after, count, 1)
-        eval_sil_counts, eval_sil_before, eval_sil_after = _region_stats(evaluation_before, evaluation_after, count, 2, radius)
-        eval_counts, _, _ = _region_stats(evaluation_before, evaluation_after, count, 1)
-        valid_eval = eval_counts > 0
-        valid_eval_sil = eval_sil_counts > 0
         evaluation = None
-        if valid_eval.any():
-            evaluation = {'pixels': int(eval_counts.sum()),
-                          'rgb_before': float(np.average(eval_rgb_before[valid_eval], weights=eval_counts[valid_eval])),
-                          'rgb_after': float(np.average(eval_rgb_after[valid_eval], weights=eval_counts[valid_eval])),
-                          'sil_pixels': int(eval_sil_counts.sum()),
-                          'sil_before': float(np.average(eval_sil_before[valid_eval_sil], weights=eval_sil_counts[valid_eval_sil])) if valid_eval_sil.any() else None,
-                          'sil_after': float(np.average(eval_sil_after[valid_eval_sil], weights=eval_sil_counts[valid_eval_sil])) if valid_eval_sil.any() else None}
+        if not short_comparison:
+            _, eval_rgb_before, eval_rgb_after = _region_stats(evaluation_before, evaluation_after, count, 1)
+            eval_sil_counts, eval_sil_before, eval_sil_after = _region_stats(evaluation_before, evaluation_after, count, 2, radius)
+            eval_counts, _, _ = _region_stats(evaluation_before, evaluation_after, count, 1)
+            valid_eval = eval_counts > 0
+            valid_eval_sil = eval_sil_counts > 0
+            if valid_eval.any():
+                evaluation = {'pixels': int(eval_counts.sum()),
+                              'rgb_before': float(np.average(eval_rgb_before[valid_eval], weights=eval_counts[valid_eval])),
+                              'rgb_after': float(np.average(eval_rgb_after[valid_eval], weights=eval_counts[valid_eval])),
+                              'sil_pixels': int(eval_sil_counts.sum()),
+                              'sil_before': float(np.average(eval_sil_before[valid_eval_sil], weights=eval_sil_counts[valid_eval_sil])) if valid_eval_sil.any() else None,
+                              'sil_after': float(np.average(eval_sil_after[valid_eval_sil], weights=eval_sil_counts[valid_eval_sil])) if valid_eval_sil.any() else None}
         transitions.append({'round': global_round + 1, 'faces_before': count, 'faces_after': len(model.triangles),
+                            'refinement_step': trainer.global_step - round_train_steps,
+                            'selection_seconds': selection_seconds,
                             'global_step': trainer.global_step, 'training_indices': indices, 'training_losses': training_losses, 'event': event,
                             'visible': visible, 'features': decisions.features, 'feature_scales': np.asarray(feature_info['normalization_scales']),
                             'candidate_info': feature_info, 'vertex_mapping': vertex_mapping, 'observation_graphs': graph_files,
@@ -949,6 +1016,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             passive_faces = set(event['passive_faces'])
             record = {'round': transition['round'], 'segment_status': 'open',
                       'faces_before': transition['faces_before'], 'faces_after': transition['faces_after'],
+                      'refinement_step': transition.get('refinement_step'),
+                      'selection_seconds': transition.get('selection_seconds'),
                       'global_step': transition['global_step'], 'training_indices': transition['training_indices'],
                       'training_losses': transition.get('training_losses'),
                       'visible_face_ids': transition['visible'].tolist(), 'actions': transition['actions'].tolist(),
@@ -995,7 +1064,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     ppo_metrics = None
     if ppo_enabled:
         from nerf.refinement_ppo import prepare_ppo_batch, ppo_update
+        ppo_start = time.perf_counter() if short_comparison else None
         batch, batch_stats = prepare_ppo_batch(policy, critic, transitions, returns)
+        if short_comparison and batch_stats['valid_actor_samples'] == 0:
+            raise ValueError('Short PPO batch has no executed request with a valid return; refusing to claim a policy update')
         ppo_metrics = {'batch': batch_stats, 'epochs': ppo_update(policy, critic, optimizer, batch,
                        ppo_clip, ppo_epochs, ppo_value_coef, ppo_entropy_coef),
                        'credit_assignment': config['ppo']['credit']}
@@ -1004,6 +1076,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                 ('face', 'budget', 'old_logp', 'status', 'target', 'old_value', 'raw_advantage', 'advantage')}
                 for step in item['steps']]
         ppo_history.append(ppo_metrics)
+        if short_comparison:
+            ppo_metrics['update_seconds'] = time.perf_counter() - ppo_start
+            ppo_metrics['batch_number'] = len(ppo_history)
+            ppo_metrics['trajectory_rounds'] = [int(transition['round']) for transition in transitions]
         losses = [None] * len(transitions)
         advantage_stats = [batch_stats] * len(transitions)
         trainer.log('[INFO] PPO update: {}'.format(ppo_metrics))
@@ -1026,6 +1102,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         transition['advantage_stats'] = advantage_stats[t]
         record = {'round': transition['round'], 'faces_before': transition['faces_before'],
                   'faces_after': transition['faces_after'], 'global_step': transition['global_step'],
+                  'refinement_step': transition.get('refinement_step'),
+                  'selection_seconds': transition.get('selection_seconds'),
                   'training_indices': transition['training_indices'], 'training_losses': transition.get('training_losses'), 'event': event,
                   'executed_edges': len(event['executed_edges']), 'added_faces': event['added_faces'],
                   'policy_loss': transition['policy_loss'],

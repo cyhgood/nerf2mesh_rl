@@ -1,6 +1,8 @@
 """Warm up one consistent Stage 1 mesh/model before collecting PPO trajectories."""
 import copy
+import json
 import os
+import time
 
 import numpy as np
 import torch
@@ -9,6 +11,56 @@ from nerf.refinement_experiment import _train_branch
 from nerf.refinement_multiround import run_multiround, _save
 from nerf.stage0_initialization import sha256_file
 from nerf.stage1_topology_checkpoint import capture_topology
+
+
+def _validate_short_initialization(opt):
+    """Reject incompatible parameter-only sources before the 1000-step warmup."""
+    from nerf.refinement_candidates import FEATURE_VERSION
+    from nerf.refinement_gnn import RankedTextureFacePolicy, RANK_POLICY_VERSION
+    from nerf.refinement_multibranch import load_trajectory_policy
+    from nerf.refinement_ppo import FaceValueGNN
+    from nerf.refinement_texture import TEXTURE_FEATURE_VERSION
+    actor_path = getattr(opt, 'refine_ppo_init_actor', '')
+    if not actor_path or not os.path.isfile(actor_path):
+        raise ValueError('Short PPO requires an explicit existing actor initialization checkpoint')
+    source = torch.load(actor_path, map_location='cpu')
+    config = source.get('config', {})
+    if not config.get('checkpoint_sha256') or not config.get('mesh_sha256'):
+        raise ValueError('Short PPO actor source lacks its training provenance')
+    cpu_rng = torch.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        actor = load_trajectory_policy(actor_path, config['checkpoint_sha256'], config['mesh_sha256'])
+        if not isinstance(actor, RankedTextureFacePolicy):
+            raise ValueError('Short PPO requires a categorical texture GNN actor')
+        expected = {'mode': getattr(opt, 'refine_candidate_mode', 'area'),
+                    'fraction': getattr(opt, 'refine_candidate_fraction', .5),
+                    'min_area': getattr(opt, 'refine_min_face_area', 1e-12),
+                    'ema_beta': getattr(opt, 'refine_gradient_ema_beta', .9),
+                    'area_fraction': getattr(opt, 'refine_area_fraction', .4),
+                    'texture_fraction': getattr(opt, 'refine_texture_fraction', .1),
+                    'self_loops': getattr(opt, 'refine_graph_self_loops', False)}
+        if (bool(config.get('allow_stop', False)) != bool(getattr(opt, 'refine_rank_stop', False)) or
+                any(actor.candidate_settings[key] != value for key, value in expected.items())):
+            raise ValueError('Short PPO actor candidate, graph or stop settings differ from this run')
+        critic_path = getattr(opt, 'refine_ppo_init_critic', '')
+        if critic_path:
+            critic_source = torch.load(critic_path, map_location='cpu')
+            critic_config = critic_source.get('config', {})
+            if ('ppo_critic' not in critic_source or 'ppo' not in critic_config or
+                    critic_config.get('feature_version') != FEATURE_VERSION or
+                    critic_config.get('texture_feature_version') != TEXTURE_FEATURE_VERSION or
+                    critic_config.get('policy_architecture') != RANK_POLICY_VERSION or
+                    critic_config['ppo'].get('critic_architecture', 'texture_face_value_gnn_budget_v1') != 'texture_face_value_gnn_budget_v1'):
+                raise ValueError('Short PPO critic source has incompatible graph features or architecture')
+            try:
+                FaceValueGNN().load_state_dict(critic_source['ppo_critic'], strict=True)
+            except RuntimeError as error:
+                raise ValueError('Short PPO critic source has incompatible weights') from error
+    finally:
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state_all(cuda_rng)
 
 
 def run_ppo_bootstrap(trainer, train_data, val_data):
@@ -31,9 +83,17 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
     if (getattr(opt, 'refine_ppo_init_actor', '') and
             os.path.realpath(opt.refine_ppo_init_actor) == os.path.realpath(os.path.join(output, 'trajectory.pt'))):
         raise ValueError('PPO output trajectory must not overwrite the actor initialization checkpoint')
+    if (getattr(opt, 'refine_ppo_init_critic', '') and
+            os.path.realpath(opt.refine_ppo_init_critic) == os.path.realpath(os.path.join(output, 'trajectory.pt'))):
+        raise ValueError('PPO output trajectory must not overwrite the critic initialization checkpoint')
+    short_comparison = getattr(opt, 'stage1_short_compare', False)
+    if short_comparison:
+        _validate_short_initialization(opt)
+    short_before = 0.
     if opt.refine_multiround_resume:
         saved = torch.load(opt.refine_multiround_resume, map_location='cpu')
-        reference = saved.get('config', {}).get('checkpoint')
+        bootstrap_resume = saved.get('stage') == 1 and 'bootstrap_steps' in saved
+        reference = opt.refine_multiround_resume if bootstrap_resume else saved.get('config', {}).get('checkpoint')
         if not reference or not os.path.isfile(reference):
             raise ValueError('PPO trajectory bootstrap checkpoint is unavailable')
         bootstrap = torch.load(reference, map_location='cpu')
@@ -42,15 +102,45 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
             raise ValueError('PPO bootstrap source or warmup differs from the resumed trajectory')
         opt.ckpt = reference
         os.makedirs(output, exist_ok=True)
+        if bootstrap_resume and os.path.exists(os.path.join(output, 'trajectory.pt')):
+            raise ValueError('A PPO trajectory already exists in the output directory; resume it instead of overwriting it from bootstrap')
+        if short_comparison:
+            short_before = float(saved.get('short_elapsed_seconds', bootstrap.get('bootstrap_seconds', 0.)))
+        if bootstrap_resume:
+            from nerf.stage1_topology_checkpoint import restore_topology
+            restore_topology(trainer.model, bootstrap['stage1_topology'], bootstrap['model']['vertices_offsets'], trainer.device)
+            trainer.model.load_state_dict(bootstrap['model'], strict=True)
+            trainer.optimizer = trainer.optimizer_fn(trainer.model)
+            trainer.optimizer.load_state_dict(bootstrap['mesh_optimizer'])
+            trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+            trainer.lr_scheduler.load_state_dict(bootstrap['mesh_scheduler'])
+            trainer.scaler.load_state_dict(bootstrap['scaler'])
+            trainer.global_step = bootstrap['global_step']
+            if short_comparison:
+                trainer._ppo_bootstrap_vertex_state = bootstrap['vertex_gradient_state']
+            opt.refine_multiround_resume = ''
     else:
         if opt.ckpt != 'scratch':
             raise ValueError('New PPO bootstrap requires --ckpt scratch; never combine an unrelated Stage 1 checkpoint and mesh')
         os.makedirs(output, exist_ok=False)
-        indices = np.random.RandomState(opt.seed).choice(len(train_data.poses), steps).tolist()
+        if short_comparison:
+            from nerf.stage1_short_comparison import training_indices
+            indices = training_indices(opt.seed, len(train_data.poses), 0, steps)
+            trainer._ppo_bootstrap_vertex_state = {'ema': np.zeros(len(trainer.model.vertices), dtype=np.float64),
+                                                   'seen': np.zeros(len(trainer.model.vertices), dtype=bool)}
+        else:
+            indices = np.random.RandomState(opt.seed).choice(len(train_data.poses), steps).tolist()
+        if short_comparison and getattr(opt, 'mark_untrained', False):
+            trainer.model.mark_untrained_grid(train_data)
+        started = time.perf_counter()
         before = opt.refine
         try:
             opt.refine = False
-            _train_branch(trainer, train_data, indices, opt.seed)
+            if short_comparison:
+                _train_branch(trainer, train_data, indices, opt.seed, trainer._ppo_bootstrap_vertex_state,
+                              getattr(opt, 'refine_gradient_ema_beta', .9))
+            else:
+                _train_branch(trainer, train_data, indices, opt.seed)
         finally:
             opt.refine = before
         topology = capture_topology(trainer.model)
@@ -59,8 +149,68 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
                      'stage0_checkpoint': os.path.abspath(opt.stage0_checkpoint), 'stage0_sha256': sha256_file(opt.stage0_checkpoint),
                      'initial_mesh': os.path.abspath(opt.mesh), 'initial_mesh_sha256': sha256_file(opt.mesh),
                      'mesh_optimizer': trainer.optimizer.state_dict(), 'mesh_scheduler': trainer.lr_scheduler.state_dict(),
-                     'scaler': trainer.scaler.state_dict()}
+                     'scaler': trainer.scaler.state_dict(), 'bootstrap_seconds': time.perf_counter() - started}
+        if short_comparison:
+            bootstrap['vertex_gradient_state'] = trainer._ppo_bootstrap_vertex_state
+            short_before = bootstrap['bootstrap_seconds']
         opt.ckpt = os.path.join(output, 'bootstrap_stage1.pt')
         _save(opt.ckpt, bootstrap)
         trainer.log('[INFO] PPO bootstrap saved matching model, offsets and topology at step {}'.format(trainer.global_step))
-    run_multiround(trainer, train_data, val_data, list(selection), list(evaluation))
+    if not short_comparison:
+        run_multiround(trainer, train_data, val_data, list(selection), list(evaluation))
+        return
+    trainer._short_seconds_before = short_before
+    trainer._short_start = time.perf_counter()
+    trajectory_path = os.path.join(output, 'trajectory.pt')
+    while True:
+        opt.refine = True
+        run_multiround(trainer, train_data, val_data, list(selection), list(evaluation))
+        state = torch.load(trajectory_path, map_location='cpu')
+        completed_rounds = len(state['history']) + len(state['transitions'])
+        if state['completed'] and completed_rounds == 8:
+            break
+        if completed_rounds > 8 or trainer.global_step >= 6000:
+            raise ValueError('Short PPO trajectory exceeds the requested schedule')
+        opt.refine_multiround_resume = trajectory_path
+    if trainer.global_step != 6000:
+        raise ValueError('Short PPO did not reach exactly 6000 steps')
+    training_seconds = trainer._short_seconds_before + time.perf_counter() - trainer._short_start
+    from nerf.utils import PSNRMeter, SSIMMeter, LPIPSMeter
+    from nerf.stage1_short_comparison import INSPIRATION
+    trainer.metrics = [PSNRMeter(), SSIMMeter(), LPIPSMeter(device=trainer.device)]
+    trainer.evaluate(val_data.dataloader())
+    records = state['history'] + state['transitions']
+    from nerf.stage1_short_comparison import REFINEMENT_STEPS, TOTAL_BUDGET, PER_ROUND_BUDGET
+    if ([item['refinement_step'] for item in records] != list(REFINEMENT_STEPS) or
+            any(item['event']['added_faces'] > PER_ROUND_BUDGET for item in records) or
+            sum(item['event']['added_faces'] for item in records) > TOTAL_BUDGET):
+        raise ValueError('Short PPO refinement history does not match the schedule and budgets')
+    if len(state['ppo_history']) != 4 or any(len(item['epochs']) != 2 for item in state['ppo_history']):
+        raise ValueError('Short PPO did not complete four batches with two update epochs each')
+    refinement_seconds = sum(float(item.get('selection_seconds') or 0.) for item in records)
+    policy_seconds = refinement_seconds + sum(float(item.get('update_seconds') or 0.) for item in state['ppo_history'])
+    report = {'method': 'ppo', 'description': INSPIRATION, 'training_steps': trainer.global_step,
+              'stage0_checkpoint': os.path.abspath(opt.stage0_checkpoint), 'stage0_sha256': sha256_file(opt.stage0_checkpoint),
+              'initial_mesh': os.path.abspath(opt.mesh), 'initial_mesh_sha256': sha256_file(opt.mesh),
+              'checkpoint': trajectory_path, 'bootstrap_checkpoint': opt.ckpt,
+              'validation_image_count': len(val_data.poses), 'validation_metrics': trainer.last_evaluation_metrics,
+              'metric_definition': 'mean per-image PSNR, torchmetrics SSIM and VGG LPIPS; white background; validation split',
+              'faces': len(trainer.model.triangles), 'vertices': len(trainer.model.vertices),
+              'training_seconds': training_seconds,
+              'policy_seconds': policy_seconds, 'refinement_seconds': refinement_seconds,
+              'policy_timing_definition': 'training-view selection, graph, topology and PPO replay/update; excludes reward and validation rendering',
+              'refinement_events': [{'global_step': item['refinement_step'], 'faces_before': item['faces_before'],
+                                     'faces_after': item['faces_after'], 'actual_added_faces': item['event']['added_faces'],
+                                     'requested_count': len(item['event']['requested_faces']),
+                                     'selection_seconds': item['selection_seconds']} for item in records],
+              'ppo_batches': state['ppo_history'], 'configuration': vars(opt),
+              'ppo_trajectory_rounds': len(records),
+              'ppo_batch_count': len(state['ppo_history']),
+              'ppo_actual_epoch_count': sum(len(item['epochs']) for item in state['ppo_history']),
+              'ppo_batches_with_actor_samples': sum(item['batch']['valid_actor_samples'] > 0 for item in state['ppo_history']),
+              'policy_initialization': state['config']['ppo'],
+              'policy_initialization_mode': 'actor and optional critic weights only; new mesh, mesh optimizer and PPO optimizer',
+              'training_sample_order': 'shared seeded 6000-index sequence'}
+    with open(os.path.join(output, 'short_stage1_report.json'), 'w') as destination:
+        json.dump(report, destination, indent=2, allow_nan=False)
+    trainer.log('[INFO] Short PPO comparison completed on validation; test split was not used')
