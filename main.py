@@ -186,6 +186,7 @@ if __name__ == '__main__':
     parser.add_argument('--refine_reinitialize_legacy_policy', action='store_true', help='reinitialize incompatible completed legacy policy and vertex EMA')
     parser.add_argument('--refine_multiround_resume', type=str, default='', help='resume trajectory checkpoint')
     parser.add_argument('--refine_fft_short_eval', action='store_true', help='evaluate FFT policy and baselines from a saved bootstrap')
+    parser.add_argument('--refine_fft_no_refine_reference', default='', help='existing FFT comparison directory; run only continuous no-refine control')
     parser.add_argument('--refine_fft_bootstrap', default='', help='matching Stage 1 PPO bootstrap checkpoint')
     parser.add_argument('--refine_multibranch_eval', action='store_true', help='compare RL, high-error and random over consecutive refinement rounds')
     parser.add_argument('--refine_face_gradient_diagnostics', action='store_true', help='save per-face fixed-region gradient diagnostics during multi-branch evaluation')
@@ -213,6 +214,8 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.refine_fft_no_refine_reference and not opt.refine_fft_short_eval:
+        parser.error('--refine_fft_no_refine_reference requires --refine_fft_short_eval')
     fft_eval_bootstrap = None
     if opt.refine_fft_short_eval:
         from nerf.refinement_fft_evaluation import prepare_options

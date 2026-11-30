@@ -1,5 +1,6 @@
 """Prepare an FFT policy comparison from its exact Stage 1 bootstrap."""
 import copy
+import json
 import os
 import numpy as np
 import torch
@@ -63,10 +64,42 @@ def prepare_options(opt):
         raise ValueError('FFT comparison does not support selection-view Sobel gradient diagnostics')
     opt.refine_multibranch_eval = True; opt.refine_multibranch_policy_mode = 'rank'
     opt.refine_gradient_ema_warmup_steps = 0
+    selection_default = opt.refine_selection_views is None
+    evaluation_default = opt.refine_evaluation_views is None
     if opt.refine_selection_views is None:
         opt.refine_selection_views = list(config['selection_views'])
     if opt.refine_evaluation_views is None:
         opt.refine_evaluation_views = list(config['evaluation_views'])
+    reference_dir = getattr(opt, 'refine_fft_no_refine_reference', '')
+    if reference_dir:
+        reference_file = os.path.join(reference_dir, 'multibranch_comparison.json')
+        mask_file = os.path.join(reference_dir, 'evaluation_gradient_masks.npz')
+        if not os.path.isfile(reference_file) or not os.path.isfile(mask_file):
+            raise ValueError('Reference comparison JSON and gradient mask file are required')
+        with open(reference_file) as f:
+            reference = json.load(f)
+        if selection_default:
+            opt.refine_selection_views = reference.get('selection_views')
+        if evaluation_default:
+            opt.refine_evaluation_views = reference.get('evaluation_views')
+        if (reference.get('checkpoint_sha256') != file_sha256(opt.refine_fft_bootstrap) or
+                reference.get('mesh_sha256') != file_sha256(mesh) or
+                reference.get('policy_checkpoint_sha256') != file_sha256(opt.refine_multibranch_policy)):
+            raise ValueError('Reference comparison has different bootstrap, mesh or policy hashes')
+        if (reference.get('selection_dataset') != 'train' or reference.get('evaluation_dataset') != 'validation' or
+                reference.get('selection_views') != opt.refine_selection_views or
+                reference.get('evaluation_views') != opt.refine_evaluation_views or
+                reference.get('rounds') != opt.refine_multibranch_rounds or
+                reference.get('optimization_steps') != opt.refine_experiment_steps or
+                reference.get('per_round_budget') != opt.refine_face_budget):
+            raise ValueError('Reference comparison views, schedule or budget differ')
+        if (len(reference.get('training_indices', [])) != opt.refine_multibranch_rounds or
+                len(reference.get('training_seeds', [])) != opt.refine_multibranch_rounds or
+                any(len(x) != opt.refine_experiment_steps for x in reference['training_indices'])):
+            raise ValueError('Reference training sample sequence or seed history is missing')
+        opt._fft_no_refine_reference = reference
+        opt._fft_no_refine_reference_file = os.path.abspath(reference_file)
+        opt._fft_no_refine_reference_mask = os.path.abspath(mask_file)
     return checkpoint
 
 
@@ -87,6 +120,10 @@ def run_fft_comparison(trainer, train_data, val_data, checkpoint):
     if not opt.refine_experiment_output or os.path.exists(opt.refine_experiment_output):
         raise ValueError('FFT comparison output must be a new directory')
     model = trainer.model
+    reference = getattr(opt, '_fft_no_refine_reference', None)
+    if reference is not None and (reference.get('initial_global_step') != int(checkpoint['global_step']) or
+                                  reference.get('initial_faces') != len(checkpoint['stage1_topology']['triangles'])):
+        raise ValueError('Reference starting global step or face count differs from bootstrap')
     topology = checkpoint['stage1_topology']
     if 'vertices_offsets' not in checkpoint['model']:
         raise ValueError('Bootstrap is missing vertex offsets')

@@ -42,6 +42,8 @@ class FFTEvaluationTest(unittest.TestCase):
             scheduler_fn = lambda o: torch.optim.lr_scheduler.LambdaLR(o, lambda _: 1.)
             optimizer = optim_fn(model); scheduler = scheduler_fn(optimizer)
             scaler = torch.cuda.amp.GradScaler(enabled=False)
+            (model.color.square() + model.vertices_offsets.square().sum()).backward()
+            optimizer.step(); optimizer.zero_grad(); scheduler.step()
             bootstrap = {'stage': 1, 'model': copy.deepcopy(model.state_dict()), 'stage1_topology': capture_topology(model),
                          'mesh_optimizer': optimizer.state_dict(), 'mesh_scheduler': scheduler.state_dict(),
                          'scaler': scaler.state_dict(), 'global_step': 1000, 'stage0_checkpoint': stage0,
@@ -89,6 +91,33 @@ class FFTEvaluationTest(unittest.TestCase):
                     self.assertLessEqual(r['actual_added_faces'], 2)
                     self.assertEqual(r['unfilled_budget'], 2-r['actual_added_faces'])
                     self.assertIn('overall', r['metrics'])
+            reference_dir = opt.refine_experiment_output
+            no_opt = copy.copy(opt)
+            no_opt.refine_fft_no_refine_reference = reference_dir
+            no_opt.refine_selection_views = None; no_opt.refine_evaluation_views = None
+            no_opt.refine_experiment_output = os.path.join(root, 'no_refine')
+            no_checkpoint = prepare_options(no_opt)
+            model = Model()
+            trainer = SimpleNamespace(opt=no_opt, model=model, device=torch.device('cpu'), optimizer_fn=optim_fn,
+                                      lr_scheduler_fn=scheduler_fn, scaler=torch.cuda.amp.GradScaler(enabled=False),
+                                      global_step=0, criterion=torch.nn.SmoothL1Loss(reduction='none'),
+                                      log=lambda *x: None, post_train_step=lambda: None)
+            trainer.eval_step = eval_step
+            trainer.train_step = lambda data: (None, None, (model.color - .8).square() + (model.vertices_offsets - .1).square().sum())
+            run_fft_comparison(trainer, Dataset('train'), Dataset('val'), no_checkpoint)
+            with open(os.path.join(no_opt.refine_experiment_output, 'multibranch_comparison.json')) as f:
+                no_result = json.load(f)
+            branch = no_result['branches'][0]
+            self.assertEqual(branch['method'], 'no_refine')
+            self.assertEqual(branch['initial_faces'], branch['final_faces'])
+            self.assertEqual(branch['optimizer_steps_before']['max'], 1.)
+            self.assertEqual(branch['optimizer_steps_after']['max'], 7.)
+            self.assertEqual([r['training_indices'] for r in branch['rounds']], result['training_indices'])
+            self.assertEqual([r['training_seed'] for r in branch['rounds']], result['training_seeds'])
+            self.assertTrue(all(r['actual_added_faces'] == 0 for r in branch['rounds']))
+            bad_no_opt = copy.copy(no_opt); bad_no_opt.refine_experiment_steps = 3
+            with self.assertRaisesRegex(ValueError, 'views, schedule or budget'):
+                prepare_options(bad_no_opt)
             bad = copy.deepcopy(config); bad['checkpoint_sha256'] = 'wrong'
             torch.save({'config': bad, 'policy': policy.state_dict()}, policy_path)
             with self.assertRaisesRegex(ValueError, 'Bootstrap hash'):

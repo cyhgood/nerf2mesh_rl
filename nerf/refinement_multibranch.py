@@ -273,6 +273,15 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
     initial = _observe_silhouette(trainer, val_data, evaluation_views, texture=True, texture_target_mask=True)
     shapes = [item[4] for item in initial]
     gradient_masks = [item[9].copy() for item in initial]
+    reference = getattr(opt, '_fft_no_refine_reference', None)
+    if reference is not None:
+        if [list(shape) for shape in shapes] != reference.get('evaluation_shapes'):
+            raise ValueError('Validation image shapes differ from reference comparison')
+        with np.load(opt._fft_no_refine_reference_mask, allow_pickle=False) as reference_masks:
+            for view, mask in zip(evaluation_views, gradient_masks):
+                key = 'view_{}'.format(view)
+                if key not in reference_masks or not np.array_equal(mask, reference_masks[key].reshape(-1)):
+                    raise ValueError('Validation gradient mask differs from reference comparison')
     initial_metrics = full_frame_metrics(initial, evaluation_views, shapes, gradient_masks)
     gradient_mask_path = os.path.join(opt.refine_experiment_output, 'evaluation_gradient_masks.npz')
     np.savez_compressed(gradient_mask_path, **{'view_{}'.format(view): mask.reshape(shape)
@@ -303,6 +312,15 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         training_seeds.append(seed)
         training_indices.append(np.random.RandomState(seed).choice(
             len(train_data.poses), opt.refine_experiment_steps).tolist())
+
+    if reference is not None:
+        training_indices = reference['training_indices']
+        training_seeds = reference['training_seeds']
+        if any(not isinstance(i, int) or i < 0 or i >= len(train_data.poses)
+               for group in training_indices for i in group):
+            raise ValueError('Reference training indices are invalid for the current dataset')
+        if any(not isinstance(seed, int) or seed < 0 or seed >= 2**32 for seed in training_seeds):
+            raise ValueError('Reference training seed is invalid')
 
     result = {'checkpoint': os.path.abspath(opt.ckpt), 'checkpoint_sha256': checkpoint_hash,
               'mesh': os.path.abspath(opt.mesh), 'mesh_sha256': mesh_hash,
@@ -360,7 +378,13 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         result['rl_candidate_settings'] = policy.candidate_settings
         result['rl_training_objective'] = policy.training_objective
 
-    branches = [('rl', None)] + ([('rl_compare', None)] if comparison_policy is not None else []) + [('high_error', None)] + [('random', seed) for seed in seeds]
+    branches = ([('no_refine', None)] if reference is not None else [('rl', None)] + ([('rl_compare', None)] if comparison_policy is not None else []) + [('high_error', None)] + [('random', seed) for seed in seeds])
+    if reference is not None:
+        result['reference_comparison'] = opt._fft_no_refine_reference_file
+        result['reference_comparison_sha256'] = file_sha256(opt._fft_no_refine_reference_file)
+        result['optimizer_comparison'] = ('no_refine restores bootstrap optimizer and scheduler and retains their state across all segments; '
+                                          'refinement branches reconstruct optimizer and scheduler after each topology update')
+        result['reference_data_limit'] = 'training image indices and validation masks verified; image file content hashes were not saved by the reference'
     _save_json(os.path.join(opt.refine_experiment_output, 'multibranch_metadata.json'), result)
     opt.refine = False
     for method, random_seed in branches:
@@ -379,6 +403,42 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         cumulative = 0
         random_generator = np.random.RandomState(random_seed) if method == 'random' else None
         branch_name = '{}_{}'.format(method, random_seed) if random_seed is not None else method
+        if method == 'no_refine':
+            topology = model.triangles.detach().clone()
+            initial_vertex_count = len(model.vertices)
+            initial_v_cumsum = model.v_cumsum.copy()
+            initial_f_cumsum = model.f_cumsum.copy()
+            def optimizer_steps():
+                steps = [float(x['step'].item() if torch.is_tensor(x['step']) else x['step'])
+                         for x in trainer.optimizer.state.values() if 'step' in x]
+                return {'count': len(steps), 'min': min(steps) if steps else None, 'max': max(steps) if steps else None}
+            branch['optimizer_handling'] = 'restore bootstrap once; preserve optimizer, scheduler and scaler across segments'
+            branch['optimizer_steps_before'] = optimizer_steps()
+            for round_index in range(opt.refine_multibranch_rounds):
+                losses = _train_branch(trainer, train_data, training_indices[round_index],
+                                       training_seeds[round_index], reset_optimizer=False)
+                if (len(model.vertices) != initial_vertex_count or not torch.equal(model.triangles, topology) or
+                        not np.array_equal(model.v_cumsum, initial_v_cumsum) or
+                        not np.array_equal(model.f_cumsum, initial_f_cumsum)):
+                    raise RuntimeError('No-refine optimization unexpectedly changed mesh topology')
+                metrics = full_frame_metrics(_observe_silhouette(trainer, val_data, evaluation_views,
+                                              texture=True, texture_target_mask=True),
+                                             evaluation_views, shapes, gradient_masks)
+                branch['rounds'].append({'round': round_index + 1, 'faces_before': len(topology),
+                                         'faces_after': len(model.triangles), 'actual_added_faces': 0,
+                                         'training_indices': training_indices[round_index],
+                                         'training_seed': training_seeds[round_index], 'training_losses': losses,
+                                         'optimizer_steps': optimizer_steps(),
+                                         'scheduler_last_epoch': int(trainer.lr_scheduler.last_epoch),
+                                         'metrics': metrics})
+                _save_json(os.path.join(opt.refine_experiment_output, 'branch_no_refine.json'), branch)
+            branch['final_faces'] = len(model.triangles)
+            branch['final_vertices'] = len(model.vertices)
+            branch['final_metrics'] = branch['rounds'][-1]['metrics']
+            branch['optimizer_steps_after'] = optimizer_steps()
+            result['branches'].append(branch)
+            _save_json(os.path.join(opt.refine_experiment_output, 'branch_no_refine.json'), branch)
+            continue
         for round_index in range(opt.refine_multibranch_rounds):
             face_count = len(model.triangles)
             observations = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True,
@@ -652,5 +712,7 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         raise RuntimeError('Evaluation policy weights changed')
     if comparison_policy is not None and any(not torch.equal(value, comparison_policy.state_dict()[key]) for key, value in comparison_initial.items()):
         raise RuntimeError('Comparison policy weights changed')
+    if reference is not None:
+        result['policy_weights_unchanged'] = True
     _save_json(os.path.join(opt.refine_experiment_output, 'multibranch_comparison.json'), result)
     trainer.log('[INFO] multi-branch comparison written to ' + opt.refine_experiment_output)

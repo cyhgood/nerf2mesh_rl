@@ -98,14 +98,15 @@ def _foreground_errors(before, refined, control, view_ids):
                   'refined_error': means[1], 'control_error': means[2]}
 
 
-def _train_branch(trainer, dataset, indices, seed, vertex_state=None, ema_beta=0.9, gradient_diagnostics=None):
+def _train_branch(trainer, dataset, indices, seed, vertex_state=None, ema_beta=0.9, gradient_diagnostics=None, reset_optimizer=True):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     trainer.model.train()
-    trainer.optimizer = trainer.optimizer_fn(trainer.model)
-    trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+    if reset_optimizer:
+        trainer.optimizer = trainer.optimizer_fn(trainer.model)
+        trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
     silhouette_losses = []
     depth_losses = []
     depth_valid_pixels = []
