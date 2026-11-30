@@ -199,7 +199,15 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         raise ValueError('Random selection seeds must be unique integers in [0, 2**32 - 1]')
     if not os.path.isfile(opt.refine_multibranch_policy):
         raise ValueError('Provide --refine_multibranch_policy with a trajectory.pt file')
-    _select_views(len(val_data.poses), 1, selection_views, evaluation_views)
+    fft_evaluation = getattr(opt, 'refine_fft_short_eval', False)
+    if fft_evaluation:
+        if (not selection_views or len(set(selection_views)) != len(selection_views) or
+                any(v < 0 or v >= len(train_data.poses) for v in selection_views) or
+                not evaluation_views or len(set(evaluation_views)) != len(evaluation_views) or
+                any(v < 0 or v >= len(val_data.poses) for v in evaluation_views)):
+            raise ValueError('FFT evaluation requires valid unique training selection and validation evaluation views')
+    else:
+        _select_views(len(val_data.poses), 1, selection_views, evaluation_views)
     checkpoint_hash, mesh_hash = file_sha256(opt.ckpt), file_sha256(opt.mesh)
     policy = load_trajectory_policy(opt.refine_multibranch_policy, checkpoint_hash, mesh_hash)
     if policy_mode == 'rank' and not isinstance(policy, CandidatePolicy):
@@ -208,8 +216,11 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
     comparison_path = getattr(opt, 'refine_multibranch_compare_policy', '')
     comparison_policy = load_trajectory_policy(comparison_path, checkpoint_hash, mesh_hash) if comparison_path else None
     from nerf.refinement_gnn import RankedFFTFacePolicy
-    if isinstance(policy, RankedFFTFacePolicy) or isinstance(comparison_policy, RankedFFTFacePolicy):
-        raise ValueError('FFT policy requires training-view selection; this multi-branch evaluator uses validation selection views')
+    if fft_evaluation:
+        if not isinstance(policy, RankedFFTFacePolicy) or comparison_policy is not None or policy_mode != 'rank':
+            raise ValueError('FFT evaluation requires a single FFT categorical policy and rank mode')
+    elif isinstance(policy, RankedFFTFacePolicy) or isinstance(comparison_policy, RankedFFTFacePolicy):
+        raise ValueError('FFT policy requires the training-view FFT evaluation entry')
     if policy_mode != 'rank' and (isinstance(policy, RankedTextureFacePolicy) or isinstance(comparison_policy, RankedTextureFacePolicy)):
         raise ValueError('Categorical checkpoint evaluation requires --refine_multibranch_policy_mode rank; it uses categorical greedy actions')
     if comparison_policy is not None:
@@ -222,7 +233,7 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
     if getattr(opt, 'refine_observation_graph', False) and not isinstance(policy, CandidatePolicy):
         raise ValueError('Observation graph recording requires the current CandidatePolicy checkpoint')
     initial_policy = copy.deepcopy(policy.state_dict())
-    use_texture_observation = (isinstance(policy, TextureFacePolicy) or isinstance(comparison_policy, TextureFacePolicy) or
+    use_texture_observation = not fft_evaluation and (isinstance(policy, TextureFacePolicy) or isinstance(comparison_policy, TextureFacePolicy) or
                                getattr(policy, 'candidate_settings', {}).get('mode') == 'hybrid' or
                                getattr(comparison_policy, 'candidate_settings', {}).get('mode') == 'hybrid' or
                                getattr(opt, 'refine_multiround_grad_weight', 0.) > 0)
@@ -245,11 +256,15 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
     warmup_beta = policy.candidate_settings['ema_beta'] if isinstance(policy, CandidatePolicy) else getattr(opt, 'refine_gradient_ema_beta', 0.9)
     warmup_state = {'ema': np.zeros(len(model.vertices), dtype=np.float64),
                     'seen': np.zeros(len(model.vertices), dtype=bool)}
+    if fft_evaluation:
+        warmup_state = copy.deepcopy(trainer._fft_bootstrap_ema)
     checkpoint_step = start_step
     if isinstance(policy, CandidatePolicy) and warmup_steps != policy.candidate_settings['training_ema_warmup_steps']:
         trainer.log('[INFO] evaluation EMA warmup differs from the policy training configuration')
     opt.refine = False
     ema_warmup = _warmup_vertex_ema(trainer, train_data, warmup_state, warmup_steps, warmup_beta, opt.seed)
+    if fft_evaluation:
+        ema_warmup['method'] = trainer._fft_bootstrap_ema_method
     if warmup_steps:
         model_state = copy.deepcopy(model.state_dict())
         old_vertices, old_triangles = model.vertices.clone(), model.triangles.clone()
@@ -274,6 +289,11 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         model.triangles_errors_cnt = torch.zeros(len(old_triangles), device=trainer.device)
         trainer.scaler.load_state_dict(scaler_state)
         trainer.global_step = start_step
+        if fft_evaluation:
+            trainer.optimizer = trainer.optimizer_fn(model)
+            trainer.optimizer.load_state_dict(copy.deepcopy(trainer._fft_bootstrap_optimizer))
+            trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+            trainer.lr_scheduler.load_state_dict(copy.deepcopy(trainer._fft_bootstrap_scheduler))
 
     # Draw samples once so every branch optimizes exactly the same sequence.
     training_indices = []
@@ -289,6 +309,10 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
               'policy_checkpoint': os.path.abspath(opt.refine_multibranch_policy),
               'policy_checkpoint_sha256': file_sha256(opt.refine_multibranch_policy),
               'selection_views': selection_views, 'evaluation_views': evaluation_views,
+              'selection_dataset': 'train' if fft_evaluation else 'validation',
+              'fft_cutoff': policy.fft_cutoff if fft_evaluation else None,
+              'evaluation_dataset': 'validation',
+              'bootstrap_optimizer': 'restored identically for each branch; rebuilt after each topology update by _train_branch' if fft_evaluation else None,
               'evaluation_pixel_set': 'all pixels in each fixed validation view',
               'evaluation_shapes': [list(shape) for shape in shapes],
               'rgb_metric': 'RGB mean SmoothL1 on white background',
@@ -327,7 +351,7 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
                                    'pixel distance to a ground-truth alpha > 0.5 boundary over selection views')
     result['contour_radius_pixels'] = contour_radius
     result['rl_policy_feature_version'] = FEATURE_VERSION if isinstance(policy, CandidatePolicy) else 'legacy_three_features'
-    result['rl_vertex_ema_initialization'] = 'zeros on starting Stage 1 mesh followed by recorded warmup optimization steps'
+    result['rl_vertex_ema_initialization'] = (trainer._fft_bootstrap_ema_method if fft_evaluation else 'zeros on starting Stage 1 mesh followed by recorded warmup optimization steps')
     if isinstance(policy, CandidatePolicy):
         result['rl_selection'] = ('categorical greedy: highest current candidate/stop logit at each budget' if isinstance(policy, RankedTextureFacePolicy) else
                                   'highest current probability; rescore all untried candidates when budget changes; always request'
@@ -347,7 +371,7 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         branch = {'method': method, 'random_seed': random_seed,
                   'policy_evaluation_mode': ('categorical_greedy' if isinstance(policy, RankedTextureFacePolicy) else policy_mode if isinstance(policy, CandidatePolicy) else 'legacy_rank') if is_rl else None,
                   'policy_type': ('gnn' if isinstance(policy, SparseFacePolicy) else 'mlp') if is_rl else None,
-                  'policy_architecture': (RANK_POLICY_VERSION if isinstance(policy, RankedTextureFacePolicy) else TEXTURE_POLICY_VERSION if isinstance(policy, TextureFacePolicy) else POLICY_VERSION if isinstance(policy, SparseFacePolicy) else 'candidate_mlp_v1') if is_rl else None,
+                  'policy_architecture': ('face_gnn_fft_categorical_v1' if fft_evaluation and is_rl else RANK_POLICY_VERSION if isinstance(policy, RankedTextureFacePolicy) else TEXTURE_POLICY_VERSION if isinstance(policy, TextureFacePolicy) else POLICY_VERSION if isinstance(policy, SparseFacePolicy) else 'candidate_mlp_v1') if is_rl else None,
                   'candidate_rule': policy.candidate_settings if is_rl and isinstance(policy, CandidatePolicy) else ('all visible faces' if not is_rl else 'legacy visible faces'),
                   'policy_training_reward_weights': getattr(policy, 'training_reward_weights', None) if is_rl else None,
                   'initial_faces': len(model.triangles), 'initial_global_step': trainer.global_step,
@@ -357,7 +381,9 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
         branch_name = '{}_{}'.format(method, random_seed) if random_seed is not None else method
         for round_index in range(opt.refine_multibranch_rounds):
             face_count = len(model.triangles)
-            observations = _observe_silhouette(trainer, val_data, selection_views, texture=collect_selection_texture)
+            observations = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True,
+                            fft_cutoff=primary_policy.fft_cutoff if is_rl else None) if fft_evaluation else
+                            _observe_silhouette(trainer, val_data, selection_views, texture=collect_selection_texture))
             vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
             faces = model.triangles.cpu().numpy()
             sums, counts, means, areas, near_counts, min_distance, contour_views = selection_face_observations(
@@ -391,7 +417,10 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
                             policy.candidate_settings['fraction'], policy.candidate_settings['min_area'],
                             policy.candidate_settings['self_loops'] if isinstance(policy, SparseFacePolicy) else getattr(opt, 'refine_graph_self_loops', False), **candidate_kw)
                         if isinstance(policy, SparseFacePolicy):
-                            if isinstance(policy, TextureFacePolicy):
+                            if fft_evaluation:
+                                from nerf.refinement_fft import add_fft_features
+                                add_fft_features(graph, observations, policy.fft_cutoff)
+                            elif isinstance(policy, TextureFacePolicy):
                                 from nerf.refinement_graph import add_texture_features
                                 add_texture_features(graph, observations)
                             graph_state = policy_graph_state(graph)
@@ -468,7 +497,8 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
                           policy.candidate_settings['ema_beta'] if isinstance(policy, CandidatePolicy) else 0.9,
                           gradient_diagnostics=loss_diagnostics)
             loss_diagnostic_report = training_losses.pop('loss_gradient_diagnostics', None)
-            after_selection = _observe_silhouette(trainer, val_data, selection_views, texture=collect_selection_texture)
+            after_selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True)
+                               if fft_evaluation else _observe_silhouette(trainer, val_data, selection_views, texture=collect_selection_texture))
             if graph_files is not None:
                 post_sums, post_pixels, post_views = visibility_counts(after_selection, len(model.triangles))
                 post_kw = dict(candidate_mode=settings['mode'], area_fraction=settings['area_fraction'], texture_fraction=settings['texture_fraction'])
@@ -480,7 +510,11 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
                     post_sums, post_pixels, post_views, len(selection_views), vertex_state['ema'], vertex_state['seen'],
                     round_budget - actual, round_budget, policy.candidate_settings['fraction'],
                     policy.candidate_settings['min_area'], policy.candidate_settings['self_loops'] if isinstance(policy, SparseFacePolicy) else getattr(opt, 'refine_graph_self_loops', False), **post_kw)
-                if isinstance(policy, TextureFacePolicy):
+                if fft_evaluation:
+                    from nerf.refinement_fft import add_fft_features
+                    post_fft = _observe_silhouette(trainer, train_data, selection_views, training_dataset=True, fft_cutoff=policy.fft_cutoff)
+                    add_fft_features(post_graph, post_fft, policy.fft_cutoff)
+                elif isinstance(policy, TextureFacePolicy):
                     add_texture_features(post_graph, after_selection)
                 post_graph['metadata']['policy'] = 'shared ' + ('gnn' if isinstance(policy, SparseFacePolicy) else 'mlp') + ' policy'
                 save_face_graph(graph_files['after'], post_graph,
@@ -493,8 +527,16 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
             else:
                 grad_counts = np.zeros(face_count, dtype=np.int64)
                 grad_before = grad_after = np.full(face_count, np.nan)
-                texture_sum = texture_error_sum = np.zeros(face_count)
+                texture_sum = np.full(face_count, np.nan) if fft_evaluation else np.zeros(face_count)
+                texture_error_sum = np.full(face_count, np.nan) if fft_evaluation else np.zeros(face_count)
                 texture_counts = np.zeros(face_count, dtype=np.int64)
+                if fft_evaluation and is_rl:
+                    texture_sum = np.zeros(face_count, dtype=np.float64)
+                    for obs in observations:
+                        ids, values, valid = obs[0], obs[5], obs[6]
+                        valid = valid & (ids >= 0) & (ids < face_count) & np.isfinite(values)
+                        texture_counts += np.bincount(ids[valid], minlength=face_count)
+                        texture_sum += np.bincount(ids[valid], weights=values[valid], minlength=face_count)
             diagnostic_files = None
             if diagnose_gradients:
                 from nerf.refinement_gradient_diagnostics import gradient_diagnostics, three_phase_gradient_diagnostics

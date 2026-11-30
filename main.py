@@ -185,6 +185,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_gradient_ema_warmup_steps', type=int, default=0, help='optimization steps used to initialize vertex gradient EMA before the first refinement')
     parser.add_argument('--refine_reinitialize_legacy_policy', action='store_true', help='reinitialize incompatible completed legacy policy and vertex EMA')
     parser.add_argument('--refine_multiround_resume', type=str, default='', help='resume trajectory checkpoint')
+    parser.add_argument('--refine_fft_short_eval', action='store_true', help='evaluate FFT policy and baselines from a saved bootstrap')
+    parser.add_argument('--refine_fft_bootstrap', default='', help='matching Stage 1 PPO bootstrap checkpoint')
     parser.add_argument('--refine_multibranch_eval', action='store_true', help='compare RL, high-error and random over consecutive refinement rounds')
     parser.add_argument('--refine_face_gradient_diagnostics', action='store_true', help='save per-face fixed-region gradient diagnostics during multi-branch evaluation')
     parser.add_argument('--refine_loss_gradient_diagnostics', action='store_true', help='compare RGB and image-gradient parameter gradients during multi-branch optimization')
@@ -211,6 +213,10 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    fft_eval_bootstrap = None
+    if opt.refine_fft_short_eval:
+        from nerf.refinement_fft_evaluation import prepare_options
+        fft_eval_bootstrap = prepare_options(opt)
 
     if (opt.stage1_short_compare and opt.refine_update_method == 'ppo' and not opt.refine_multiround_resume
             and os.path.isdir(opt.workspace) and os.listdir(opt.workspace)):
@@ -414,6 +420,11 @@ if __name__ == '__main__':
         
         else:
             valid_loader = NeRFDataset(opt, device=device, type='val').dataloader()
+
+            if opt.refine_fft_short_eval:
+                from nerf.refinement_fft_evaluation import run_fft_comparison
+                run_fft_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap)
+                raise SystemExit(0)
 
             if opt.refine_experiment_steps:
                 if getattr(opt, 'refine_ppo_bootstrap_steps', 0):
