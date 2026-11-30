@@ -168,6 +168,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_texture_fraction', type=float, default=0.1)
     parser.add_argument('--refine_action_mode', choices=['bernoulli', 'categorical'], default='bernoulli')
     parser.add_argument('--refine_update_method', choices=['policy_gradient', 'ppo'], default='policy_gradient')
+    parser.add_argument('--refine_ppo_baseline', choices=('critic', 'leave_one_out'), default='critic',
+                        help='PPO value baseline; leave_one_out has no learned critic')
     parser.add_argument('--refine_ppo_clip', type=float, default=.2)
     parser.add_argument('--refine_ppo_epochs', type=int, default=3)
     parser.add_argument('--refine_ppo_value_coef', type=float, default=.5)
@@ -241,6 +243,10 @@ if __name__ == '__main__':
 
     if opt.refine_loss_gradient_diagnostics and (opt.refine_loss_gradient_interval < 1 or opt.refine_loss_gradient_max_samples < 1):
         parser.error('Loss-gradient diagnostic interval and maximum samples must be positive')
+    if opt.refine_ppo_baseline != 'critic' and opt.refine_update_method != 'ppo':
+        parser.error('--refine_ppo_baseline leave_one_out requires PPO')
+    if opt.refine_ppo_init_critic and opt.refine_ppo_baseline != 'critic':
+        parser.error('--refine_ppo_init_critic cannot be used without a critic')
     if opt.refine_ppo_init_critic and opt.refine_update_method != 'ppo':
         parser.error('--refine_ppo_init_critic requires --refine_update_method ppo')
 

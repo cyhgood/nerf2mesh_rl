@@ -44,6 +44,8 @@ def _validate_short_initialization(opt):
                 any(actor.candidate_settings[key] != value for key, value in expected.items())):
             raise ValueError('Short PPO actor candidate, graph or stop settings differ from this run')
         critic_path = getattr(opt, 'refine_ppo_init_critic', '')
+        if critic_path and getattr(opt, 'refine_ppo_baseline', 'critic') != 'critic':
+            raise ValueError('Cannot initialize a critic in leave-one-out mode')
         if critic_path:
             critic_source = torch.load(critic_path, map_location='cpu')
             critic_config = critic_source.get('config', {})
@@ -87,6 +89,10 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
             os.path.realpath(opt.refine_ppo_init_critic) == os.path.realpath(os.path.join(output, 'trajectory.pt'))):
         raise ValueError('PPO output trajectory must not overwrite the critic initialization checkpoint')
     short_comparison = getattr(opt, 'stage1_short_compare', False)
+    if short_comparison and not opt.refine_multiround_resume:
+        protected = ('trajectory.pt', 'bootstrap_stage1.pt', 'short_stage1_report.json')
+        if any(os.path.exists(os.path.join(output, name)) for name in protected):
+            raise ValueError('Short PPO output already contains experiment files; use a new output directory')
     if short_comparison:
         _validate_short_initialization(opt)
     short_before = 0.
@@ -185,11 +191,15 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
             any(item['event']['added_faces'] > PER_ROUND_BUDGET for item in records) or
             sum(item['event']['added_faces'] for item in records) > TOTAL_BUDGET):
         raise ValueError('Short PPO refinement history does not match the schedule and budgets')
-    if len(state['ppo_history']) != 4 or any(len(item['epochs']) != 2 for item in state['ppo_history']):
+    if len(state['ppo_history']) != 4 or any(len(item['epochs']) != 2 and not
+            (item['batch'].get('update_skipped_reason') == 'fewer_than_two_valid_decisions' and not item['epochs'])
+            for item in state['ppo_history']):
         raise ValueError('Short PPO did not complete four batches with two update epochs each')
     refinement_seconds = sum(float(item.get('selection_seconds') or 0.) for item in records)
     policy_seconds = refinement_seconds + sum(float(item.get('update_seconds') or 0.) for item in state['ppo_history'])
-    report = {'method': 'ppo', 'description': INSPIRATION, 'training_steps': trainer.global_step,
+    report = {'method': 'ppo', 'description': INSPIRATION,
+              'ppo_baseline': state['config']['ppo'].get('baseline_mode', 'critic'),
+              'baseline_note': 'Leave-one-out mode is inspired by methods without learned value prediction; it does not reproduce the LeGS advantage calculation and is not guaranteed unbiased for coupled sequential actions.', 'training_steps': trainer.global_step,
               'stage0_checkpoint': os.path.abspath(opt.stage0_checkpoint), 'stage0_sha256': sha256_file(opt.stage0_checkpoint),
               'initial_mesh': os.path.abspath(opt.mesh), 'initial_mesh_sha256': sha256_file(opt.mesh),
               'checkpoint': trajectory_path, 'bootstrap_checkpoint': opt.ckpt,

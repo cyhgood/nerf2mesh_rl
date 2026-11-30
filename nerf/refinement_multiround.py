@@ -441,6 +441,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     action_mode = getattr(opt, 'refine_action_mode', 'bernoulli')
     update_method = getattr(opt, 'refine_update_method', 'policy_gradient')
     ppo_enabled = update_method == 'ppo'
+    ppo_baseline = getattr(opt, 'refine_ppo_baseline', 'critic')
+    if ppo_baseline not in ('critic', 'leave_one_out') or (ppo_baseline != 'critic' and not ppo_enabled):
+        raise ValueError('Invalid PPO baseline mode')
+    if ppo_baseline != 'critic' and getattr(opt, 'refine_ppo_init_critic', ''):
+        raise ValueError('Cannot initialize a critic in leave-one-out mode')
     short_comparison = getattr(opt, 'stage1_short_compare', False)
     ppo_clip = getattr(opt, 'refine_ppo_clip', .2)
     ppo_epochs = getattr(opt, 'refine_ppo_epochs', 3)
@@ -525,16 +530,17 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     if ppo_enabled:
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
         critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
-        config['ppo'] = {'clip': ppo_clip, 'epochs': ppo_epochs, 'value_coef': ppo_value_coef,
+        config['ppo'] = {'baseline_mode': ppo_baseline, 'clip': ppo_clip, 'epochs': ppo_epochs, 'value_coef': ppo_value_coef,
                          'entropy_coef': ppo_entropy_coef,
                          'actor_init': os.path.abspath(init_path) if init_path else None,
                          'actor_init_sha256': file_sha256(init_path) if init_path else None,
                          'critic_init': os.path.abspath(critic_init_path) if critic_init_path else None,
                          'critic_init_sha256': file_sha256(critic_init_path) if critic_init_path else None,
                          'selection_view_dataset': 'train', 'reward_view_dataset': 'train',
-                         'critic': 'separate two-layer face GNN; budget at each face decision, initial budget for unrequested faces',
-                         'critic_architecture': 'texture_face_value_gnn_budget_v1',
-                         'advantage': 'finite requester lineage return plus valid passive-neighbor returns minus corresponding critic values; normalize valid decisions only',
+                         'critic': ('separate two-layer face GNN; budget at each face decision, initial budget for unrequested faces' if ppo_baseline == 'critic' else None),
+                         'critic_architecture': ('texture_face_value_gnn_budget_v1' if ppo_baseline == 'critic' else None),
+                         'advantage': ('finite requester lineage return plus valid passive-neighbor returns minus corresponding critic values; normalize valid decisions only' if ppo_baseline == 'critic' else
+                                       'combined requester/passive return minus leave-one-out mean of other valid decisions; normalize valid decisions only; coupled actions do not guarantee an unbiased gradient'),
                          'credit': 'approximate requester return plus valid passive-neighbor returns; rejected and stop actions have no fabricated advantage',
                          'replay': 'stochastic categorical conditional probability using exact remaining candidates and budget'}
     if short_comparison:
@@ -549,7 +555,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'stage1_policy_start_step', 'stage1_policy_allow_early_mesh', 'stage1_refine_at_steps', 'stage1_full_report',
                         'stage1_recovery_checkpoint', 'stage1_recovery_output', 'stage1_resume_checkpoint',
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
-                        'refine_ppo_entropy_coef', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
+                        'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
@@ -560,8 +566,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     policy = (RankedTextureFacePolicy() if action_mode == 'categorical' else TextureFacePolicy()) if policy_type == 'gnn' else CandidatePolicy()
     critic = None
     if ppo_enabled:
-        from nerf.refinement_ppo import FaceValueGNN
-        critic = FaceValueGNN()
+        if ppo_baseline == 'critic':
+            from nerf.refinement_ppo import FaceValueGNN
+            critic = FaceValueGNN()
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
         if init_path and not opt.refine_multiround_resume:
             from nerf.refinement_multibranch import load_trajectory_policy
@@ -620,9 +627,12 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         requested_config = dict(config)
         if ppo_enabled and 'ppo' in old_config:
             old_config['ppo'] = dict(old_config['ppo'])
+            old_config['ppo'].setdefault('baseline_mode', 'critic')
+            if old_config['ppo']['baseline_mode'] != ppo_baseline:
+                raise ValueError('PPO baseline mode mismatch; start a new experiment with actor initialization only')
             old_config['ppo'].setdefault('critic_init', None)
             old_config['ppo'].setdefault('critic_init_sha256', None)
-            old_config['ppo'].setdefault('critic_architecture', 'texture_face_value_gnn_budget_v1')
+            old_config['ppo'].setdefault('critic_architecture', 'texture_face_value_gnn_budget_v1' if ppo_baseline == 'critic' else None)
         old_action_mode = old_config.pop('action_mode', 'bernoulli')
         old_stop = old_config.pop('allow_stop', False)
         requested_config.pop('action_mode')
@@ -785,9 +795,14 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         if old_feature_version == FEATURE_VERSION:
             policy.load_state_dict(saved['policy'])
         if ppo_enabled:
-            if any(key not in saved for key in ('ppo_critic', 'ppo_rng_state')):
-                raise ValueError('PPO resume checkpoint lacks critic or random state')
-            critic.load_state_dict(saved['ppo_critic'], strict=True)
+            if 'ppo_rng_state' not in saved:
+                raise ValueError('PPO resume checkpoint lacks random state')
+            if critic is not None:
+                if 'ppo_critic' not in saved:
+                    raise ValueError('PPO resume checkpoint lacks critic state')
+                critic.load_state_dict(saved['ppo_critic'], strict=True)
+            elif 'ppo_critic' in saved:
+                raise ValueError('Leave-one-out PPO checkpoint unexpectedly contains critic state')
         if old_feature_version == FEATURE_VERSION:
             if old_objective == policy_objective and not reward_changed:
                 optimizer.load_state_dict(saved['policy_optimizer'])
@@ -838,7 +853,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                  'reward_transition': reward_transition,
                  'generator_state': generator.get_state(), 'history': history, 'transitions': transitions}
         if ppo_enabled:
-            state['ppo_critic'] = critic.state_dict()
+            if critic is not None:
+                state['ppo_critic'] = critic.state_dict()
             state['ppo_history'] = ppo_history
             state['ppo_rng_state'] = {'python': random.getstate(), 'numpy': np.random.get_state(),
                                       'torch': torch.get_rng_state(),
@@ -1066,14 +1082,14 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         from nerf.refinement_ppo import prepare_ppo_batch, ppo_update
         ppo_start = time.perf_counter() if short_comparison else None
         batch, batch_stats = prepare_ppo_batch(policy, critic, transitions, returns)
-        if short_comparison and batch_stats['valid_actor_samples'] == 0:
+        if short_comparison and ppo_baseline == 'critic' and batch_stats['valid_actor_samples'] == 0:
             raise ValueError('Short PPO batch has no executed request with a valid return; refusing to claim a policy update')
         ppo_metrics = {'batch': batch_stats, 'epochs': ppo_update(policy, critic, optimizer, batch,
                        ppo_clip, ppo_epochs, ppo_value_coef, ppo_entropy_coef),
                        'credit_assignment': config['ppo']['credit']}
         for transition, item in zip(transitions, batch):
             transition['ppo_decisions'] = [{key: step[key] for key in
-                ('face', 'budget', 'old_logp', 'status', 'target', 'old_value', 'raw_advantage', 'advantage')}
+                ('face', 'budget', 'old_logp', 'status', 'target', 'old_value', 'baseline', 'raw_advantage', 'advantage')}
                 for step in item['steps']]
         ppo_history.append(ppo_metrics)
         if short_comparison:

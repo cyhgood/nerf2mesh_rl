@@ -110,6 +110,50 @@ class PPOTest(unittest.TestCase):
         self.assertTrue(rejected)
         self.assertTrue(all(s['advantage'] is None for s in rejected))
 
+    def test_leave_one_out_credit_and_actor_only_update(self):
+        actor, first = self.transition(seed=7)
+        _, second = self.transition(seed=9)
+        returns = [np.array([1., 2., 3., 4.]), np.array([4., 5., 6., 7.])]
+        batch, stats = prepare_ppo_batch(actor, None, [first, second], returns)
+        valid = [s for item in batch for s in item['steps'] if s['target'] is not None]
+        self.assertGreaterEqual(len(valid), 2)
+        for step in valid:
+            others = [x['target'] for x in valid if x is not step]
+            self.assertAlmostEqual(step['baseline'], np.mean(others))
+            self.assertAlmostEqual(step['raw_advantage'], step['target'] - np.mean(others))
+        self.assertAlmostEqual(np.mean([s['advantage'] for s in valid]), 0.)
+        self.assertEqual(stats['valid_critic_samples'], 0)
+        self.assertTrue(all(s['advantage'] is None for item in batch for s in item['steps'] if s['status'] != 'executed'))
+        for item in batch:
+            for step in item['steps']:
+                if step['target'] is None:
+                    continue
+                edge = next(e for e in item['transition']['event']['edge_events'] if e['requester_face'] == step['face'])
+                vals = returns[0 if item is batch[0] else 1]
+                expected = vals[step['face']] + sum(vals[n] for n in edge['affected_faces']
+                    if n in item['transition']['event']['passive_faces'] and np.isfinite(vals[n]))
+                self.assertAlmostEqual(step['target'], expected)
+        before = actor.weight.detach().clone()
+        metrics = ppo_update(actor, None, torch.optim.Adam(actor.parameters(), lr=.01), batch, epochs=2)
+        self.assertAlmostEqual(metrics[0]['ratio_mean'], 1., places=5)
+        self.assertTrue(all(m['value_loss'] is None for m in metrics))
+        self.assertFalse(torch.equal(before, actor.weight))
+
+    def test_leave_one_out_insufficient_samples_skips_update(self):
+        actor, transition = self.transition()
+        no_batch, no_stats = prepare_ppo_batch(actor, None, [transition], [np.full(4, np.nan)])
+        self.assertEqual(no_stats['update_skipped_reason'], 'fewer_than_two_valid_decisions')
+        self.assertEqual(ppo_update(actor, None, torch.optim.Adam(actor.parameters()), no_batch), [])
+        face = next(e['requester_face'] for e in transition['event']['edge_events'])
+        values = np.full(4, np.nan); values[face] = 3.
+        batch, stats = prepare_ppo_batch(actor, None, [transition], [values])
+        self.assertEqual(stats['valid_return_samples'], 1)
+        self.assertEqual(stats['valid_actor_samples'], 0)
+        step = next(s for s in batch[0]['steps'] if s['target'] is not None)
+        self.assertIsNone(step['baseline'])
+        self.assertIsNone(step['advantage'])
+        self.assertEqual(ppo_update(actor, None, torch.optim.Adam(actor.parameters()), batch), [])
+
     def test_sampled_stop_is_replayed_without_invented_advantage(self):
         vertices, faces, features, graph = HybridCategoricalTest().geometry()
         actor = FakePolicy(stop=100.)

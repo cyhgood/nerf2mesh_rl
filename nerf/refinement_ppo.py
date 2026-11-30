@@ -131,6 +131,7 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
     if len(transitions) != len(returns):
         raise ValueError('PPO returns do not match trajectory length')
     batch, raw_advantages = [], []
+    valid_decisions = []
     with torch.no_grad():
         for transition, result in zip(transitions, returns):
             ids, nodes, removal, steps, edges = _steps(transition)
@@ -146,8 +147,8 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
             for step in steps:
                 if step['index'] is not None:
                     node_budgets[nodes[step['index']]] = step['budget']
-            value_pred = critic.values(graph, node_budgets).detach().cpu().numpy()
-            if not np.isfinite(value_pred).all():
+            value_pred = critic.values(graph, node_budgets).detach().cpu().numpy() if critic is not None else None
+            if value_pred is not None and not np.isfinite(value_pred).all():
                 raise ValueError('PPO critic produced nonfinite values')
             passive = set(map(int, transition['event']['passive_faces']))
             face_to_node = np.asarray(graph['face_to_node'])
@@ -156,24 +157,38 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
                 logp, _ = _condition(actor, hidden, removal, step, transition.get('allow_stop', False))
                 if not torch.isfinite(logp) or abs(float(logp) - step['old_logp']) > log_tolerance:
                     raise ValueError('PPO old log probability does not match replayed sampling state')
-                step['target'] = None; step['old_value'] = None; step['raw_advantage'] = None; step['advantage'] = None
+                step['target'] = None; step['old_value'] = None; step['baseline'] = None; step['raw_advantage'] = None; step['advantage'] = None
                 face = step['face']
                 if step['status'] != 'executed' or face is None or not np.isfinite(values[face]):
                     continue
-                credit = float(values[face]); baseline = float(value_pred[face_to_node[face]])
+                credit = float(values[face]); baseline = float(value_pred[face_to_node[face]]) if critic is not None else None
                 for neighbor in edges[face]['affected_faces']:
                     neighbor = int(neighbor)
                     if neighbor in passive and np.isfinite(values[neighbor]):
                         if neighbor >= len(face_to_node) or face_to_node[neighbor] < 0:
                             raise ValueError('PPO passive face missing from saved graph')
-                        credit += float(values[neighbor]); baseline += float(value_pred[face_to_node[neighbor]])
+                        credit += float(values[neighbor])
+                        if critic is not None:
+                            baseline += float(value_pred[face_to_node[neighbor]])
                 step['target'] = credit
-                step['old_value'] = baseline
-                step['raw_advantage'] = credit - baseline
-                step['advantage'] = credit - baseline
-                raw_advantages.append(step['advantage'])
+                valid_decisions.append(step)
+                if critic is not None:
+                    step['old_value'] = baseline
+                    step['baseline'] = baseline
+                    step['raw_advantage'] = credit - baseline
+                    step['advantage'] = credit - baseline
+                    raw_advantages.append(step['advantage'])
             batch.append({'transition': transition, 'nodes': nodes, 'removal': removal, 'steps': steps, 'node_budgets': node_budgets,
-                          'critic_nodes': np.flatnonzero(valid_targets), 'critic_targets': values[graph_ids][valid_targets].copy()})
+                          'critic_nodes': np.flatnonzero(valid_targets) if critic is not None else np.empty(0, dtype=np.int64),
+                          'critic_targets': values[graph_ids][valid_targets].copy() if critic is not None else np.empty(0)})
+    if critic is None and len(valid_decisions) >= 2:
+        targets = np.asarray([step['target'] for step in valid_decisions], dtype=np.float64)
+        total = float(targets.sum())
+        for step in valid_decisions:
+            step['baseline'] = (total - step['target']) / (len(targets) - 1)
+            step['raw_advantage'] = step['target'] - step['baseline']
+            step['advantage'] = step['raw_advantage']
+            raw_advantages.append(step['advantage'])
     raw = np.asarray(raw_advantages, dtype=np.float64)
     mean = float(raw.mean()) if len(raw) else 0.
     std = float(raw.std()) if len(raw) > 1 else 1.
@@ -182,9 +197,22 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
         for step in item['steps']:
             if step['advantage'] is not None:
                 step['advantage'] = (step['advantage'] - mean) / std
-    return batch, {'valid_actor_samples': len(raw), 'advantage_mean_before': mean if len(raw) else None,
+    def distribution(values):
+        values = np.asarray([v for v in values if v is not None and np.isfinite(v)], dtype=np.float64)
+        if not len(values):
+            return {'count': 0, 'mean': None, 'min': None, 'median': None, 'max': None}
+        return {'count': len(values), 'mean': float(values.mean()), 'min': float(values.min()),
+                'median': float(np.median(values)), 'max': float(values.max())}
+    return batch, {'valid_actor_samples': len(raw), 'valid_return_samples': len(valid_decisions),
+                   'advantage_mean_before': mean if len(raw) else None,
                    'advantage_std_before': std if len(raw) else None,
-                   'valid_critic_samples': sum(len(x['critic_nodes']) for x in batch)}
+                   'valid_critic_samples': sum(len(x['critic_nodes']) for x in batch),
+                   'baseline_mode': 'critic' if critic is not None else 'leave_one_out',
+                   'update_skipped_reason': ('fewer_than_two_valid_decisions' if critic is None and len(valid_decisions) < 2 else None),
+                   'return_distribution': distribution([s['target'] for s in valid_decisions]),
+                   'baseline_distribution': distribution([s['baseline'] for s in valid_decisions]),
+                   'raw_advantage_distribution': distribution([s['raw_advantage'] for s in valid_decisions]),
+                   'normalized_advantage_distribution': distribution([s['advantage'] for s in valid_decisions])}
 
 
 def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5, entropy_coef=.01):
@@ -199,8 +227,10 @@ def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5
         ratios, kls, clipped = [], [], []
         for item in batch:
             graph = item['transition']['policy_graph']
-            critic_values = critic.values(graph, item['node_budgets'])
             if len(item['critic_nodes']):
+                if critic is None:
+                    raise ValueError('PPO critic targets require a critic')
+                critic_values = critic.values(graph, item['node_budgets'])
                 loss_value = (critic_values[torch.as_tensor(item['critic_nodes'], dtype=torch.long)] -
                               torch.as_tensor(item['critic_targets'], dtype=critic_values.dtype)).square().sum() / num_value
                 (value_coef * loss_value).backward()

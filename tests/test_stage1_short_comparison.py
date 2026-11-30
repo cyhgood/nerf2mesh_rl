@@ -204,6 +204,17 @@ class ShortComparisonTest(unittest.TestCase):
             self.assertTrue(all(len(batch['epochs']) == 2 for batch in report['ppo_batches']))
             self.assertEqual(observed_intervals, [(0, 1000)] + [(s, REFINEMENT_STEPS[i+1] if i < 7 else 6000) for i, s in enumerate(REFINEMENT_STEPS)])
             full_state = torch.load(os.path.join(full_dir, 'trajectory.pt'), map_location='cpu')
+            # Old checkpoints predate an explicit baseline_mode field.
+            legacy_state = copy.deepcopy(full_state)
+            legacy_state['config']['ppo'].pop('baseline_mode')
+            legacy_path = os.path.join(full_dir, 'legacy_critic.pt')
+            torch.save(legacy_state, legacy_path)
+            legacy_resume = trainer_for(full_dir, legacy_path)
+            with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=AssertionError('repeated bootstrap')), \
+                 mock.patch('nerf.refinement_multiround._train_branch', side_effect=AssertionError('repeated round')), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                run_ppo_bootstrap(legacy_resume, train, val)
+            self.assertEqual(legacy_resume.global_step, 6000)
             finish_resume = trainer_for(full_dir, os.path.join(full_dir, 'trajectory.pt'))
             with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=AssertionError('repeated completed training')), \
                  mock.patch('nerf.refinement_multiround._train_branch', side_effect=AssertionError('repeated completed round')), \
@@ -259,6 +270,50 @@ class ShortComparisonTest(unittest.TestCase):
                 torch.testing.assert_close(full_state['policy'][key], bootstrap_state['policy'][key])
             for key in full_state['ppo_critic']:
                 torch.testing.assert_close(full_state['ppo_critic'][key], bootstrap_state['ppo_critic'][key])
+            # A fresh leave-one-out run retains the same actor initialization, but
+            # saves no critic and can resume an interrupted open trajectory exactly.
+            def loo_trainer(output, resume=''):
+                tr = trainer_for(output, resume)
+                tr.opt.refine_ppo_baseline = 'leave_one_out'
+                tr.opt.refine_ppo_init_critic = ''
+                return tr
+            loo_dir = os.path.join(root, 'loo_full')
+            loo = loo_trainer(loo_dir)
+            with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=fake_train), \
+                 mock.patch('nerf.refinement_multiround._train_branch', side_effect=fake_train), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                run_ppo_bootstrap(loo, train, val)
+            loo_state = torch.load(os.path.join(loo_dir, 'trajectory.pt'), map_location='cpu')
+            self.assertNotIn('ppo_critic', loo_state)
+            self.assertEqual(loo_state['config']['ppo']['baseline_mode'], 'leave_one_out')
+            self.assertEqual(len(loo_state['ppo_history']), 4)
+            from nerf.refinement_multibranch import load_trajectory_policy
+            loaded = load_trajectory_policy(os.path.join(loo_dir, 'trajectory.pt'),
+                                            loo_state['config']['checkpoint_sha256'], loo_state['config']['mesh_sha256'])
+            self.assertIsInstance(loaded, RankedTextureFacePolicy)
+            loo_partial_dir = os.path.join(root, 'loo_partial')
+            with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=fake_train), \
+                 mock.patch('nerf.refinement_multiround._train_branch', side_effect=fake_train), \
+                 mock.patch.object(refinement_multiround, '_save', side_effect=interrupted_save), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                with self.assertRaisesRegex(RuntimeError, 'committed round'):
+                    run_ppo_bootstrap(loo_trainer(loo_partial_dir), train, val)
+            loo_path = os.path.join(loo_partial_dir, 'trajectory.pt')
+            wrong_mode = trainer_for(loo_partial_dir, loo_path)
+            wrong_mode.opt.refine_ppo_init_critic = ''
+            with mock.patch('nerf.refinement_multiround._train_branch', side_effect=fake_train), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                with self.assertRaisesRegex(ValueError, 'baseline mode mismatch'):
+                    run_ppo_bootstrap(wrong_mode, train, val)
+            with mock.patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=AssertionError('repeated bootstrap')), \
+                 mock.patch('nerf.refinement_multiround._train_branch', side_effect=fake_train), \
+                 mock.patch.dict(sys.modules, {'nerf.utils': metric_module}):
+                run_ppo_bootstrap(loo_trainer(loo_partial_dir, loo_path), train, val)
+            loo_resumed = torch.load(loo_path, map_location='cpu')
+            self.assertNotIn('ppo_critic', loo_resumed)
+            for key in loo_state['policy']:
+                torch.testing.assert_close(loo_state['policy'][key], loo_resumed['policy'][key])
+            torch.testing.assert_close(loo_state['vertices'], loo_resumed['vertices'])
 
 
 if __name__ == '__main__': unittest.main()
