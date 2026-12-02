@@ -1,8 +1,7 @@
 # Stage 1 UV joint training: prerequisite status
 
 The UV joint training mode is **not yet available**. `nerf/uv_refinement.py`
-contains standalone building blocks and does not modify the current renderer,
-optimizer, checkpoint, RL reward or command-line options.
+contains standalone building blocks. The renderer and optimizer parameter selection now contain an internal UV branch, but no command-line mode enables it; the default renderer, checkpoint, RL reward and training flow are unchanged.
 
 `remap_split_uv` follows the output geometry's actual face corners and
 `parent_face_id`, with split events checked against parent geometry. It shares
@@ -21,8 +20,7 @@ for bias correction. This is an explicit approximation; fresh per-vertex Adam
 steps would require another optimizer design. Unsupported or incomplete state
 fails before mutating the optimizer.
 
-`UVAppearance` is a standalone floating-point atlas sampling experiment, not the
-active renderer: for world-space camera-to-surface unit ray direction `d`, it
+`UVAppearance` is a floating-point atlas sampler used by an internal, disabled renderer branch: for world-space camera-to-surface unit ray direction `d`, it
 computes `sigmoid(base_logits(u,v) + C(u,v) @ d)`. `base_logits` has 3 channels
 and `C` has 9. Tensor row zero corresponds to `v=0`; bilinear sampling uses
 `align_corners=False` and border padding. No Stage 0 baking has been wired in.
@@ -30,17 +28,12 @@ and `C` has 9. Tensor row zero corresponds to `v=0`; bilinear sampling uses
 Before exposing an executable option, the following must be implemented and
 validated together:
 
-* One-time xatlas initialization and provenance; geometry/UV face-corner order
-  must be validated against xatlas's vertex mapping and seams.
-* Differentiable nvdiffrast UV interpolation and atlas sampling in
-  `render_stage1`, with SSAA and antialiasing verified on CUDA; the RGB used by
-  RL selection must be the new output. The original color hash grid and color
-  networks must be excluded from the active renderer and its optimizer.
-* Integrate split UV propagation and validated vertex/Adam migration at the
-  topology update as one transaction. Existing `refine_and_decimate` replaces
+* The standalone one-time xatlas unwrap validates face-corner order. It still must be connected to initialization and record provenance.
+* An internal `render_stage1` UV interpolation/sampling branch and UV-only optimizer parameter selection exist but are not enabled by a CLI. They need CUDA SSAA and antialiasing verification, proper initialization, and frozen original color networks. The RGB used by RL must be the new output.
+* A standalone transaction stages split UV propagation and validated vertex/Adam migration and rolls back geometry and optimizer state on errors. Integrate it into the topology update. Existing `refine_and_decimate` replaces
   `vertices_offsets`; `_train_branch` otherwise reconstructs the optimizer and
   scheduler. The UV path must never take that reset route.
-* Save and strictly restore UV vertices, UV face indices, both float atlases,
+* Connect the standalone versioned UV state serializer to checkpoint flows. Save and strictly restore UV vertices, UV face indices, both float atlases,
   topology, model, optimizer, scheduler, scaler, provenance and progress in
   both PPO and ordinary Stage 1 checkpoint flows. Atomicity is needed if a
   topology or checkpoint operation fails.

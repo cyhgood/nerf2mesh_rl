@@ -199,3 +199,167 @@ class UVAppearance(torch.nn.Module):
         coeff = F.grid_sample(self.direction_coefficients, grid, mode='bilinear', padding_mode='border',
                               align_corners=False)[0, :, :, 0].T.reshape(-1, 3, 3)
         return torch.sigmoid(base + (coeff * (directions / norms).unsqueeze(1)).sum(-1))
+
+
+UV_STATE_VERSION = 'stage1_uv_world_direction_v1'
+
+
+def unwrap_initial_uv(vertices, triangles):
+    """Unwrap once, rejecting any xatlas change to geometric face corners."""
+    import xatlas
+    v, f = np.asarray(vertices), np.asarray(triangles)
+    if (v.ndim != 2 or v.shape[1] != 3 or f.ndim != 2 or f.shape[1] != 3 or
+            not np.isfinite(v).all() or not np.issubdtype(f.dtype, np.integer) or
+            np.any(f < 0) or np.any(f >= len(v))):
+        raise ValueError('Invalid mesh for UV unwrap')
+    atlas = xatlas.Atlas()
+    atlas.add_mesh(v.astype(np.float32), f.astype(np.uint32))
+    chart = xatlas.ChartOptions(); chart.max_iterations = 0
+    atlas.generate(chart_options=chart, pack_options=xatlas.PackOptions())
+    mapping, uv_faces, uv = atlas[0]
+    mapping, uv_faces, uv = np.asarray(mapping), np.asarray(uv_faces), np.asarray(uv)
+    if (mapping.ndim != 1 or uv_faces.shape != f.shape or uv.shape != (len(mapping), 2) or
+            np.any(mapping < 0) or np.any(mapping >= len(v)) or np.any(uv_faces < 0) or
+            np.any(uv_faces >= len(mapping)) or not np.isfinite(uv).all() or
+            np.any(uv < 0) or np.any(uv > 1) or not np.array_equal(mapping[uv_faces], f)):
+        raise ValueError('xatlas UV faces do not preserve geometry face order and corners')
+    return uv.astype(np.float32), uv_faces.astype(np.int64), mapping.astype(np.int64)
+
+
+def shade_uv_fragments(appearance, uv_vertices, uv_faces, rast, directions, interpolate):
+    """Evaluate visible raster fragments; interpolate is e.g. nvdiffrast.interpolate.
+
+    `rast[...,3]` contains the 1-based geometry face ID. UV faces must have the
+    same order as geometry faces, and interpolation uses their separate UV
+    vertex indices. The caller is responsible for antialias and compositing.
+    """
+    if (rast.ndim != 4 or rast.shape[0] != 1 or rast.shape[-1] != 4 or
+            uv_vertices.ndim != 2 or uv_vertices.shape[-1] != 2 or
+            uv_faces.ndim != 2 or uv_faces.shape[-1] != 3 or
+            directions.shape != (*rast.shape[1:3], 3)):
+        raise ValueError('Invalid UV raster or direction dimensions')
+    visible = rast[0, ..., 3] > 0
+    if visible.any() and int(rast[0, ..., 3].max().item()) > len(uv_faces):
+        raise ValueError('Raster contains a face outside the UV topology')
+    uv, _ = interpolate(uv_vertices.unsqueeze(0), rast, uv_faces.int().contiguous())
+    if uv.shape != (*rast.shape[:3], 2):
+        raise ValueError('UV interpolation returned invalid dimensions')
+    output = torch.zeros((*rast.shape[1:3], 3), dtype=appearance.base_logits.dtype,
+                         device=appearance.base_logits.device)
+    if visible.any():
+        output[visible] = appearance(uv[0][visible].clamp(0, 1), directions[visible])
+    return output
+
+
+def refine_uv_transaction(model, optimizer, candidates, candidate_order=None,
+                          max_added_faces=None, decision_fn=None):
+    """Stage local geometry and UV updates, then commit Adam parameter swap.
+
+    Only the one-cascade bounded-mesh path is implemented. Geometry is built
+    off-model and corner/vertex mappings are checked before any model or
+    optimizer mutation. Any exception during commit restores both. Policy RNG
+    and decision_fn side effects are owned by the caller and must be discarded
+    on error; an exception must never be treated as a completed RL decision.
+    """
+    from meshutils import subdivide_longest_edges
+    names = ('vertices', 'triangles', 'vertices_offsets', 'v_cumsum', 'f_cumsum',
+             'triangles_errors', 'triangles_errors_cnt', 'parent_face_id', 'refinement_event',
+             'uv_vertices', 'uv_faces', 'uv_appearance')
+    missing = [name for name in names if not hasattr(model, name)]
+    if missing:
+        raise ValueError('UV transaction requires model fields: ' + ', '.join(missing))
+    if len(model.v_cumsum) != 2 or len(model.f_cumsum) != 2:
+        raise ValueError('UV transaction currently supports exactly one mesh cascade')
+    old_param = model.vertices_offsets
+    if (model.v_cumsum[0] != 0 or model.f_cumsum[0] != 0 or
+            model.v_cumsum[-1] != len(model.vertices) or model.f_cumsum[-1] != len(model.triangles)):
+        raise ValueError('Mesh cascade ranges do not match geometry')
+    atlas_params = list(model.uv_appearance.parameters())
+    optimizer_params = [p for group in optimizer.param_groups for p in group['params']]
+    if any(sum(p is q for q in optimizer_params) != 1 for p in atlas_params):
+        raise ValueError('Optimizer must contain every UV atlas parameter exactly once')
+    old_vertices = (model.vertices + old_param.detach()).detach().cpu().numpy()
+    old_faces = model.triangles.detach().cpu().numpy()
+    old_uv = model.uv_vertices.detach().cpu().numpy()
+    old_uv_faces = model.uv_faces.detach().cpu().numpy()
+    new_vertices, new_faces, parents, event = subdivide_longest_edges(
+        old_vertices, old_faces, candidates, return_event=True, candidate_order=candidate_order,
+        max_added_faces=max_added_faces, decision_fn=decision_fn)
+    mapping = validate_split_vertex_mapping(old_vertices, new_vertices, event)
+    new_uv, new_uv_faces = remap_split_uv(old_faces, old_uv, old_uv_faces, new_faces, parents, event)
+    device = model.vertices.device
+    new_param = torch.nn.Parameter(torch.zeros((len(new_vertices), 3), dtype=old_param.dtype, device=old_param.device))
+    state_before = optimizer.state.get(old_param)
+    group_slots = [(group, i) for group in optimizer.param_groups for i, p in enumerate(group['params']) if p is old_param]
+    if len(group_slots) != 1:
+        raise ValueError('Old vertex offset parameter not uniquely present in optimizer')
+    saved = {name: getattr(model, name) for name in names if name != 'uv_appearance'}
+    try:
+        details = migrate_adam_vertex_parameter(optimizer, old_param, new_param, mapping)
+        model.vertices = torch.as_tensor(new_vertices.copy(), dtype=model.vertices.dtype, device=device).contiguous()
+        model.triangles = torch.as_tensor(new_faces.copy(), dtype=model.triangles.dtype, device=device).contiguous()
+        model.vertices_offsets = new_param
+        model.uv_vertices = torch.as_tensor(new_uv.copy(), dtype=model.uv_vertices.dtype, device=device).contiguous()
+        model.uv_faces = torch.as_tensor(new_uv_faces.copy(), dtype=model.uv_faces.dtype, device=device).contiguous()
+        model.v_cumsum = np.array([0, len(new_vertices)], dtype=np.int64)
+        model.f_cumsum = np.array([0, len(new_faces)], dtype=np.int64)
+        model.triangles_errors = torch.zeros(len(new_faces), dtype=model.triangles_errors.dtype, device=device)
+        model.triangles_errors_cnt = torch.zeros(len(new_faces), dtype=model.triangles_errors_cnt.dtype, device=device)
+        model.parent_face_id = torch.as_tensor(parents.copy(), dtype=torch.long, device=device)
+        model.refinement_event = event
+    except Exception:
+        group, index = group_slots[0]
+        group['params'][index] = old_param
+        optimizer.state.pop(new_param, None)
+        if state_before is not None:
+            optimizer.state[old_param] = state_before
+        for name, value in saved.items():
+            setattr(model, name, value)
+        raise
+    return {'parent_face_id': parents, 'vertex_mapping': mapping, 'event': event,
+            'optimizer_migration': details}
+
+
+def _mesh_fingerprint(vertices, faces):
+    import hashlib
+    v = vertices.detach().cpu().contiguous().numpy().astype('<f4', copy=False)
+    f = faces.detach().cpu().contiguous().numpy().astype('<i8', copy=False)
+    digest = hashlib.sha256()
+    digest.update(np.asarray(v.shape, dtype='<i8').tobytes()); digest.update(v.tobytes())
+    digest.update(np.asarray(f.shape, dtype='<i8').tobytes()); digest.update(f.tobytes())
+    return digest.hexdigest()
+
+
+def capture_uv_state(model):
+    """Serialize UV state only; caller must atomically save the matching mesh."""
+    vertices = model.uv_vertices.detach().cpu().clone()
+    faces = model.uv_faces.detach().cpu().clone()
+    weights = {name: value.detach().cpu().clone() for name, value in model.uv_appearance.state_dict().items()}
+    return {'version': UV_STATE_VERSION, 'mesh_sha256': _mesh_fingerprint(model.vertices, model.triangles),
+            'uv_vertices': vertices, 'uv_faces': faces, 'appearance': weights}
+
+
+def restore_uv_state(model, saved):
+    """Validate the complete UV state and construct atlas before mutating model."""
+    if saved.get('version') != UV_STATE_VERSION:
+        raise ValueError('Unsupported or missing UV state version')
+    if saved.get('mesh_sha256') != _mesh_fingerprint(model.vertices, model.triangles):
+        raise ValueError('UV state does not match geometry topology and vertices')
+    uv, indices, weights = saved.get('uv_vertices'), saved.get('uv_faces'), saved.get('appearance')
+    if (not torch.is_tensor(uv) or uv.ndim != 2 or uv.shape[1] != 2 or not torch.is_floating_point(uv) or
+            not torch.isfinite(uv).all() or torch.any((uv < 0) | (uv > 1)) or not torch.is_tensor(indices) or
+            indices.shape != model.triangles.shape or indices.dtype not in (torch.int32, torch.int64) or
+            (indices.numel() and (indices.min() < 0 or indices.max() >= len(uv))) or not isinstance(weights, dict) or
+            set(weights) != {'base_logits', 'direction_coefficients'}):
+        raise ValueError('Invalid UV vertices, face indices or appearance fields')
+    base, coeff = weights['base_logits'], weights['direction_coefficients']
+    if (not torch.is_tensor(base) or base.ndim != 4 or base.shape[0] != 1 or base.shape[1] != 3 or
+            min(base.shape[2:]) < 1 or not torch.is_tensor(coeff) or coeff.shape != (1, 9, *base.shape[2:]) or
+            not torch.isfinite(base).all() or not torch.isfinite(coeff).all()):
+        raise ValueError('Invalid UV atlas parameter shapes or values')
+    device = model.vertices.device
+    atlas = UVAppearance(base.shape[2], base.shape[3]).to(device=device, dtype=base.dtype)
+    atlas.load_state_dict(weights, strict=True)
+    model.uv_vertices = uv.to(device=device).clone()
+    model.uv_faces = indices.to(device=device, dtype=model.triangles.dtype).clone()
+    model.uv_appearance = atlas

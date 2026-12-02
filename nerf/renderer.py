@@ -1032,8 +1032,19 @@ class NeRFRenderer(nn.Module):#
         #六、预测网格颜色
         #17.初始化RGB图像 创建全黑图像
         rgbs = torch.zeros(h * w, 3, device=device, dtype=torch.float32)
+        # The UV route is intentionally internal until checkpointing and
+        # topology updates are connected atomically. Default behavior is unchanged.
+        if getattr(self, 'uv_joint_enabled', False):
+            from .uv_refinement import shade_uv_fragments
+            if not all(hasattr(self, key) for key in ('uv_appearance', 'uv_vertices', 'uv_faces')):
+                raise RuntimeError('UV joint renderer is missing atlas or UV topology')
+            if self.uv_faces.shape != self.triangles.shape:
+                raise RuntimeError('UV face topology does not match geometry')
+            uv_rgb = shade_uv_fragments(self.uv_appearance, self.uv_vertices, self.uv_faces,
+                                         rast, dirs.view(h, w, 3), dr.interpolate)
+            rgbs = uv_rgb.reshape(-1, 3).float()
         #18.只处理有效网格像素
-        if mask_flatten.any():
+        elif mask_flatten.any():
           #19.调用NeRF颜色网络
             with torch.cuda.amp.autocast(enabled=self.opt.fp16):
                 mask_rgbs, masked_specular = self.rgb( # 调用 rgb() 根据网格表面点和观察方向预测颜色

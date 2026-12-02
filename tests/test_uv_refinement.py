@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import torch
 from meshutils import subdivide_longest_edges
-from nerf.uv_refinement import remap_split_uv, validate_split_vertex_mapping, migrate_adam_vertex_parameter, UVAppearance
+from nerf.uv_refinement import remap_split_uv, validate_split_vertex_mapping, migrate_adam_vertex_parameter, UVAppearance, shade_uv_fragments, refine_uv_transaction, capture_uv_state, restore_uv_state
 
 
 class UVRefinementTest(unittest.TestCase):
@@ -85,6 +85,105 @@ class UVRefinementTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(uv.grad).all())
         with self.assertRaisesRegex(ValueError, 'nonzero'):
             atlas(uv.detach(), torch.zeros(2, 3))
+
+    def test_fragment_gradient_and_continuity(self):
+        atlas = UVAppearance(4, 4)
+        with torch.no_grad():
+            atlas.base_logits[0, 0] = torch.arange(4.).repeat(4, 1)
+        uv = torch.tensor([[0., 0.], [1., 0.], [1., 1.]])
+        faces = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+        raster = torch.tensor([[[[.2, .3, 0., 1.]]]], requires_grad=True)
+        def fake_interpolate(attrs, rast, triangles):
+            bary = rast[..., :2]
+            xyz = (attrs[0, triangles[0, 0].long()] * bary[..., :1] +
+                   attrs[0, triangles[0, 1].long()] * bary[..., 1:2] +
+                   attrs[0, triangles[0, 2].long()] * (1 - bary.sum(-1, keepdim=True)))
+            return xyz, None
+        rgb = shade_uv_fragments(atlas, uv, faces, raster, torch.ones(1, 1, 3), fake_interpolate)
+        rgb.sum().backward()
+        self.assertTrue(torch.isfinite(raster.grad).all())
+        self.assertGreater(float(raster.grad.abs().sum()), 0.)
+        self.assertGreater(float(atlas.base_logits.grad.abs().sum()), 0.)
+
+    def test_transaction_preserves_atlas_state_and_rolls_back(self):
+        from types import SimpleNamespace
+        vertices, faces, _, _, _, _ = self.fixture()
+        atlas = UVAppearance(4, 4)
+        offsets = torch.nn.Parameter(torch.zeros(4, 3))
+        model = SimpleNamespace(vertices=torch.tensor(vertices), triangles=torch.tensor(faces),
+            vertices_offsets=offsets, v_cumsum=np.array([0, 4]), f_cumsum=np.array([0, 2]),
+            triangles_errors=torch.zeros(2), triangles_errors_cnt=torch.zeros(2),
+            parent_face_id=None, refinement_event=None, uv_vertices=torch.tensor(vertices[:, :2]),
+            uv_faces=torch.tensor(faces), uv_appearance=atlas)
+        optimizer = torch.optim.Adam([offsets] + list(atlas.parameters()), lr=.01)
+        (offsets.square().sum() + atlas.base_logits.square().sum()).backward(); optimizer.step()
+        step_before = optimizer.state[offsets]['step'].clone()
+        atlas_state = optimizer.state[atlas.base_logits]['exp_avg'].clone()
+        old_optimizer = optimizer; old_atlas = atlas.base_logits
+        result = refine_uv_transaction(model, optimizer, np.array([True, False]), max_added_faces=2)
+        self.assertEqual(len(model.vertices), 5); self.assertEqual(len(model.triangles), 4)
+        self.assertEqual(len(model.uv_vertices), 5)
+        np.testing.assert_array_equal(np.bincount(result['parent_face_id']), [2, 2])
+        self.assertIs(optimizer, old_optimizer); self.assertIs(atlas.base_logits, old_atlas)
+        torch.testing.assert_close(optimizer.state[atlas.base_logits]['exp_avg'], atlas_state)
+        torch.testing.assert_close(optimizer.state[model.vertices_offsets]['step'], step_before)
+        before_v = model.vertices.clone(); before_uv = model.uv_faces.clone()
+        before_param = model.vertices_offsets
+        with self.assertRaisesRegex(ValueError, 'boolean per face'):
+            refine_uv_transaction(model, optimizer, np.array([True]))
+        torch.testing.assert_close(model.vertices, before_v); torch.testing.assert_close(model.uv_faces, before_uv)
+        self.assertIs(model.vertices_offsets, before_param)
+        self.assertTrue(any(p is before_param for g in optimizer.param_groups for p in g['params']))
+
+    def test_transaction_rolls_back_after_commit_error(self):
+        from types import SimpleNamespace
+        class Model(SimpleNamespace):
+            def __setattr__(self, name, value):
+                if name == 'uv_faces' and self.__dict__.get('fail_once', False):
+                    self.__dict__['fail_once'] = False
+                    raise RuntimeError('injected commit failure')
+                return super().__setattr__(name, value)
+        vertices, faces, _, _, _, _ = self.fixture()
+        atlas = UVAppearance(2, 2); offset = torch.nn.Parameter(torch.zeros(4, 3))
+        model = Model(vertices=torch.tensor(vertices), triangles=torch.tensor(faces), vertices_offsets=offset,
+                      v_cumsum=np.array([0, 4]), f_cumsum=np.array([0, 2]),
+                      triangles_errors=torch.zeros(2), triangles_errors_cnt=torch.zeros(2),
+                      parent_face_id=None, refinement_event=None, uv_vertices=torch.tensor(vertices[:, :2]),
+                      uv_faces=torch.tensor(faces), uv_appearance=atlas)
+        optimizer = torch.optim.Adam([offset] + list(atlas.parameters()), lr=.01)
+        (offset.square().sum() + atlas.base_logits.square().sum()).backward(); optimizer.step()
+        moment = optimizer.state[offset]['exp_avg'].clone()
+        model.fail_once = True
+        with self.assertRaisesRegex(RuntimeError, 'injected'):
+            refine_uv_transaction(model, optimizer, np.array([True, False]), max_added_faces=2)
+        self.assertIs(model.vertices_offsets, offset)
+        self.assertTrue(any(p is offset for g in optimizer.param_groups for p in g['params']))
+        torch.testing.assert_close(optimizer.state[offset]['exp_avg'], moment)
+        torch.testing.assert_close(model.vertices, torch.tensor(vertices))
+        torch.testing.assert_close(model.triangles, torch.tensor(faces))
+        torch.testing.assert_close(model.uv_faces, torch.tensor(faces))
+
+    def test_uv_checkpoint_validation_and_roundtrip(self):
+        import io
+        from types import SimpleNamespace
+        vertices, faces, _, _, _, _ = self.fixture()
+        model = SimpleNamespace(vertices=torch.tensor(vertices), triangles=torch.tensor(faces),
+                                uv_vertices=torch.tensor(vertices[:, :2]), uv_faces=torch.tensor(faces),
+                                uv_appearance=UVAppearance(3, 4))
+        with torch.no_grad(): model.uv_appearance.base_logits.fill_(.4)
+        data = capture_uv_state(model)
+        buf = io.BytesIO(); torch.save(data, buf); buf.seek(0)
+        restored = SimpleNamespace(vertices=model.vertices.clone(), triangles=model.triangles.clone())
+        restore_uv_state(restored, torch.load(buf, weights_only=False))
+        torch.testing.assert_close(restored.uv_appearance.base_logits, model.uv_appearance.base_logits)
+        torch.testing.assert_close(restored.uv_faces, model.uv_faces)
+        restored.triangles = restored.triangles.flip(0)
+        with self.assertRaisesRegex(ValueError, 'does not match geometry'):
+            restore_uv_state(restored, data)
+        restored.triangles = model.triangles.clone()
+        wrong = copy.deepcopy(data); wrong['version'] = 'legacy'
+        with self.assertRaisesRegex(ValueError, 'version'):
+            restore_uv_state(restored, wrong)
 
     def test_adam_invalid_is_transactional(self):
         old = torch.nn.Parameter(torch.ones(2, 3)); new = torch.nn.Parameter(torch.ones(3, 3))

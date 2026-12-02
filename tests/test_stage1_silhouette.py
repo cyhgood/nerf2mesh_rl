@@ -133,6 +133,49 @@ class SilhouetteTest(unittest.TestCase):
                 self.assertTrue(torch.isfinite(offsets.grad).all())
                 self.assertGreater(offsets.grad.abs().sum().item(), 0.)
 
+    def test_uv_renderer_cpu_stub_gradients_and_rgb_path(self):
+        from nerf.uv_refinement import UVAppearance
+        class Raster:
+            def rasterize(self, ctx, vertices, triangles, shape):
+                a = torch.sigmoid(vertices[:, :1, :1]).reshape(1, 1, 1, 1).expand(1, *shape, 1)
+                b = torch.full_like(a, .2)
+                return torch.cat((a * .5, b, torch.zeros_like(a), torch.ones_like(a)), -1), None
+            def interpolate(self, attr, rast, triangles):
+                if attr.shape[-1] == 1:
+                    return torch.ones(1, *rast.shape[1:3], 1), None
+                a, b = rast[..., :1], rast[..., 1:2]
+                return (attr[:, triangles[0, 0].long()].view(1, 1, 1, -1) * a +
+                        attr[:, triangles[0, 1].long()].view(1, 1, 1, -1) * b +
+                        attr[:, triangles[0, 2].long()].view(1, 1, 1, -1) * (1-a-b)), None
+            def antialias(self, value, rast, vertices, triangles, **kwargs):
+                return value
+        def scale_img_hwc(value, size, mag='bilinear', min='bilinear'):
+            return F.interpolate(value.permute(2, 0, 1)[None], size=size,
+                                 mode=mag if size[0] >= value.shape[0] else min)[0].permute(1, 2, 0)
+        render, = load_methods('nerf/renderer.py', 'NeRFRenderer', ['render_stage1'],
+                               {'__package__': 'nerf', 'torch': torch, 'F': F, 'dr': Raster(),
+                                'scale_img_hwc': scale_img_hwc,
+                                'scale_img_hw': lambda value, size, **kwargs: F.interpolate(value[None, None], size=size, mode='nearest')[0, 0]})
+        for ssaa in (1, 2):
+            with self.subTest(ssaa=ssaa):
+                offsets = torch.nn.Parameter(torch.zeros(3, 3)); atlas = UVAppearance(4, 4)
+                with torch.no_grad(): atlas.base_logits[0, 0] = torch.arange(4.).repeat(4, 1)
+                def forbidden(*args): raise AssertionError('color network was used')
+                model = SimpleNamespace(opt=SimpleNamespace(ssaa=ssaa, fp16=False, pos_gradient_boost=1,
+                                        enable_offset_nerf_grad=False, refine_multiround=True),
+                                        vertices=torch.ones(3, 3), vertices_offsets=offsets,
+                                        triangles=torch.tensor([[0, 1, 2]], dtype=torch.int32), glctx=None,
+                                        individual_dim=0, rgb=forbidden, uv_joint_enabled=True,
+                                        uv_vertices=torch.tensor([[0., 0.], [1., 0.], [1., 1.]]),
+                                        uv_faces=torch.tensor([[0, 1, 2]], dtype=torch.int32), uv_appearance=atlas)
+                rays = torch.ones(4, 3)
+                output = render(model, rays, rays, torch.eye(4), 2, 2)
+                output['image'].sum().backward()
+                self.assertGreater(float(offsets.grad.abs().sum()), 0.)
+                self.assertGreater(float(atlas.base_logits.grad.abs().sum()), 0.)
+                self.assertTrue(torch.isfinite(offsets.grad).all())
+                self.assertTrue(torch.isfinite(atlas.base_logits.grad).all())
+
     @unittest.skipUnless(torch.cuda.is_available() and nvdiffrast is not None,
                          'CUDA and nvdiffrast required')
     def test_real_antialias_cuda_gradient(self):
