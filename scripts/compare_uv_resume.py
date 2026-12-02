@@ -103,6 +103,7 @@ def compare_runs(first, second, atol=1e-6, rtol=1e-5, expected_rounds=3):
         records = state['history'] + state['transitions']
         if ([r['round'] for r in records] != list(range(1, expected_rounds+1)) or
                 cfg.get('horizon') != expected_rounds or len(state['ppo_history']) != 1 or
+                not state['ppo_history'][0].get('epochs') or
                 state['global_step'] != bootstrap['global_step'] + expected_rounds * cfg['steps']):
             raise ValueError('Expected completed single-horizon trajectory with {} rounds: {}'.format(expected_rounds, path))
         states.append(state); boots.append(bootstrap)
