@@ -123,6 +123,14 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
         if (bootstrap.get('bootstrap_steps') != steps or bootstrap.get('stage0_sha256') != sha256_file(opt.stage0_checkpoint) or
                 bootstrap.get('initial_mesh_sha256') != sha256_file(opt.mesh)):
             raise ValueError('PPO bootstrap source or warmup differs from the resumed trajectory')
+        if getattr(opt, 'refine_uv_resume_audit', False):
+            trajectory = os.path.join(output, 'trajectory.pt')
+            if bootstrap_resume:
+                os.makedirs(output, exist_ok=False)
+            elif (os.path.realpath(opt.refine_multiround_resume) != os.path.realpath(trajectory) or
+                  saved.get('completed') or saved.get('history') or len(saved.get('transitions', [])) != 1 or
+                  not os.path.isfile(os.path.join(output, 'audit_round_0001.pt'))):
+                raise ValueError('UV audit must resume its own open round-1 trajectory in the same output directory')
         opt.ckpt = reference
         os.makedirs(output, exist_ok=True)
         if bootstrap_resume and os.path.exists(os.path.join(output, 'trajectory.pt')):

@@ -437,6 +437,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     opt = trainer.opt
     horizon = getattr(opt, 'refine_multiround_horizon', 3)
     stop_after = getattr(opt, 'refine_stop_after_round', 0)
+    audit = getattr(opt, 'refine_uv_resume_audit', False)
     if stop_after and (not getattr(opt, 'stage1_uv_joint', False) or
                        getattr(opt, 'refine_update_method', '') != 'ppo' or not 0 < stop_after < horizon):
         raise ValueError('Controlled stop requires UV PPO and a round strictly before horizon')
@@ -585,12 +586,17 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
                         'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff',
-                        'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round'}
+                        'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource
         config['stage1_depth_source'] = Stage1DepthSource(opt.stage1_depth_manifest).describe()
     model = trainer.model
+    if audit and not opt.refine_multiround_resume:
+        # A mesh bootstrap has no PPO or RNG state. Establish the same streams
+        # independently of what model construction or warmup consumed.
+        random.seed(opt.seed)
+        np.random.seed(opt.seed)
     torch.manual_seed(opt.seed)
     policy = (RankedTextureFacePolicy() if action_mode == 'categorical' else TextureFacePolicy()) if policy_type == 'gnn' else CandidatePolicy()
     if fft_mode:
@@ -900,7 +906,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             history = history + transitions
             transitions = []
 
-    def snapshot(finished):
+    def snapshot(finished, audit_name=None, *, trajectory=True):
         state = {'config': config, 'completed': finished, 'global_step': trainer.global_step,
                  'model': model.state_dict(), 'vertices': model.vertices.detach(),
                  'triangles': model.triangles.detach(), 'v_cumsum': model.v_cumsum,
@@ -924,7 +930,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                       'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
         if short_comparison:
             state['short_elapsed_seconds'] = trainer._short_seconds_before + time.perf_counter() - trainer._short_start
-        _save(os.path.join(opt.refine_experiment_output, 'trajectory.pt'), state)
+        if audit and audit_name:
+            with open(os.path.join(opt.refine_experiment_output, audit_name), 'xb') as file:
+                torch.save(state, file)
+        if trajectory:
+            _save(os.path.join(opt.refine_experiment_output, 'trajectory.pt'), state)
 
     if short_comparison and completed and len(history) == 8:
         if trainer.global_step != 6000:
@@ -943,6 +953,12 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             ema_initialization = 'zero_initial_mesh_then_warmup' if warmup_steps else 'zero_initial_mesh'
     if stop_after and len(history) + len(transitions) >= stop_after:
         raise ValueError('Controlled stop round already reached; resume without the stop option')
+    if audit:
+        if opt.refine_multiround_resume:
+            snapshot(False, 'audit_restored_round_{:04d}.pt'.format(len(history) + len(transitions)),
+                     trajectory=False)
+        else:
+            snapshot(False, 'audit_round_0000.pt', trajectory=False)
     target_round = min(horizon, len(transitions) + opt.refine_multiround_rounds)
     for t in range(len(transitions), target_round):
         global_round = len(history) + t
@@ -1106,7 +1122,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                             'reward_status': reward_status,
                             'edge_outcomes': outcomes,
                             'evaluation': evaluation})
-        snapshot(False)
+        snapshot(False, 'audit_round_{:04d}.pt'.format(global_round + 1))
         trainer.log('[INFO] multi-round {}: {} -> {} faces'.format(t + 1, count, len(model.triangles)))
         if stop_after and global_round + 1 == stop_after:
             trainer.log('[INFO] controlled stop after round {}; PPO update remains pending'.format(stop_after))

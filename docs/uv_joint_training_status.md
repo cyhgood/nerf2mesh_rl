@@ -54,13 +54,84 @@ returns normally without performing the horizon's PPO update. Resume from that
 trajectory with the same configuration and omit the stop flag. An attempt to
 stop again at an already-completed round is rejected.
 
-`scripts/compare_uv_resume.py` compares two completed, single-horizon UV PPO
-runs against their own bootstrap checkpoints. It checks source hashes,
-bootstrap and final model/geometry/UV/optimizer/scheduler/scaler, PPO actor,
-critic, optimizer, history, action trajectories, parent mappings and RNG states.
+`scripts/compare_uv_resume.py` compares single-horizon UV PPO runs with a
+byte-identical bootstrap. It checks the bootstrap hash recorded in each
+trajectory and compares model, geometry, UV state, mesh optimizer, scheduler,
+scaler, PPO actor, critic, policy optimizer, history, actions, parent mappings
+and RNG states.
 Float arrays use explicit absolute/relative tolerances and report maximum
 absolute and relative error per group; discrete values and topology are exact.
 Input files must be trusted, because PyTorch checkpoint loading uses pickle.
 This diagnostic does not guarantee identical GPU execution: small rounding
 differences can alter discrete sampling or topology and are reported as a
 mismatch rather than hidden by a float tolerance.
+
+### Shared-bootstrap Lego audit
+
+Run from this repository on the GPU machine. The source bootstrap is read-only.
+Use the same model, image, learning-rate, and scheduler options as the run that
+created the bootstrap. The example uses a 100-step warmup, 10 training steps
+per refinement round, a 64-face budget, and an FFT actor and critic initialized
+from the seed. If the source used other atlas, precision, or training options,
+adjust the common arguments before launching any path.
+
+```bash
+set -euo pipefail
+conda activate nerf2mesh39
+
+base=/home/cyh/projects/nerf2mesh
+bootstrap=/home/cyh/projects/lego_uv_resume_cont/bootstrap_stage1.pt
+root=$(mktemp -d /home/cyh/projects/lego_uv_resume_audit.XXXXXX)
+sha256sum "$bootstrap" > "$root/bootstrap.sha256"
+common=(
+  "$base/data/nerf_synthetic/lego"
+  --stage 1 --ckpt scratch --data_format nerf --scale 0.8 --bound 1
+  --stage0_checkpoint "$base/trial_syn_lego/checkpoints/ngp_stage0.pth"
+  --mesh "$base/trial_syn_lego/mesh_stage0/mesh_0.ply"
+  --refine --refine_rl --refine_mode local --refine_policy gnn
+  --refine_update_method ppo --refine_action_mode categorical
+  --refine_texture_observation fft --stage1_uv_joint --stage1_uv_atlas_size 512
+  --refine_ppo_bootstrap_steps 100 --refine_experiment_steps 10
+  --refine_face_budget 64 --refine_selection_views 0 1 --refine_evaluation_views 0 1
+  --refine_multiround --refine_multiround_rounds 3 --refine_multiround_horizon 3
+  --seed 42 --refine_uv_resume_audit
+)
+
+run() {
+  local leg=$1 checkpoint=$2 phase=$3
+  shift 3
+  sha256sum -c "$root/bootstrap.sha256"
+  python main.py "${common[@]}" --workspace "$root/${leg}_workspace" \
+    --refine_experiment_output "$root/$leg" --refine_multiround_resume "$checkpoint" \
+    "$@" 2>&1 | tee "$root/${leg}_${phase}.log"
+}
+
+run continuous "$bootstrap" start
+run continuous_repeat "$bootstrap" start
+run interrupted "$bootstrap" stop --refine_stop_after_round 1
+run interrupted "$root/interrupted/trajectory.pt" resume
+sha256sum -c "$root/bootstrap.sha256"
+
+python scripts/compare_uv_resume.py \
+  --continuous "$root/continuous/trajectory.pt" \
+  --continuous-repeat "$root/continuous_repeat/trajectory.pt" \
+  --resumed "$root/interrupted/trajectory.pt" --output "$root/comparison.json"
+```
+
+All starts load the same bootstrap model, topology, UV atlas, mesh optimizer,
+scheduler, and scaler. The bootstrap does not hold PPO state. The audit seeds
+Python, NumPy, PyTorch (CPU and CUDA), and the action generator explicitly, then
+initializes the actor, critic, and fresh PPO Adam state. Restart loads these
+states from the open trajectory, including both action and global RNG streams.
+
+The report compares round 0 and the round-1 reload with zero floating tolerance,
+then compares every round and the completed PPO update using the reported
+floating tolerance. Geometry and UV face indices, action order, and parent
+mapping use exact comparisons. If uninterrupted repeats differ, inspect the
+first divergent round in `uninterrupted_repeat`: the transition contains the
+pre-action policy graph, candidate IDs, sampled decisions, reward data and
+training losses. Compare the preceding round's geometry and atlas to narrow
+down whether differences preceded selection or arose during optimization.
+CUDA rasterization and texture gradients are candidates for investigation if
+the first divergence is in the training outputs. A post-restart difference
+alone does not establish its source.

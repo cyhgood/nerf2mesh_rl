@@ -1,4 +1,5 @@
 import os
+import random
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -115,7 +116,7 @@ class UVPPOTest(unittest.TestCase):
 
     def test_controlled_stop_three_rounds_and_comparison(self):
         from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
-        from scripts.compare_uv_resume import compare_runs
+        from scripts.compare_uv_resume import audit_runs, compare_runs
         with tempfile.TemporaryDirectory() as root:
             stage0, mesh = os.path.join(root, 'stage0'), os.path.join(root, 'mesh')
             for path in (stage0, mesh):
@@ -130,9 +131,17 @@ class UVPPOTest(unittest.TestCase):
                 obj.opt.refine_ppo_baseline = 'critic'
                 obj.uv_joint_initialization = {'version': 'test'}
                 return obj
-            full_dir, part_dir = os.path.join(root, 'full'), os.path.join(root, 'part')
-            torch.manual_seed(2); full = make(full_dir); run_ppo_bootstrap(full, Dataset(), Dataset())
-            torch.manual_seed(2); part = make(part_dir, stop=1); run_ppo_bootstrap(part, Dataset(), Dataset())
+            source_dir = os.path.join(root, 'source')
+            source = make(source_dir, stop=1)
+            run_ppo_bootstrap(source, Dataset(), Dataset())
+            shared = os.path.join(source_dir, 'bootstrap_stage1.pt')
+            full_dir, repeat_dir, part_dir = [os.path.join(root, name) for name in ('full', 'repeat', 'part')]
+            for seed, directory, stop in ((2, full_dir, 0), (91, repeat_dir, 0), (7, part_dir, 1)):
+                random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+                trainer = make(directory, shared, stop)
+                trainer.opt.refine_uv_resume_audit = True
+                run_ppo_bootstrap(trainer, Dataset(), Dataset())
+                self.assertFalse(os.path.exists(os.path.join(directory, 'bootstrap_stage1.pt')))
             partial = torch.load(os.path.join(part_dir, 'trajectory.pt'), map_location='cpu')
             self.assertFalse(partial['completed'])
             self.assertEqual(len(partial['transitions']), 1)
@@ -143,8 +152,21 @@ class UVPPOTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'already reached'):
                 run_ppo_bootstrap(repeated, Dataset(), Dataset())
             resume = make(part_dir, os.path.join(part_dir, 'trajectory.pt'))
+            resume.opt.refine_uv_resume_audit = True
             run_ppo_bootstrap(resume, Dataset(), Dataset())
             a = os.path.join(full_dir, 'trajectory.pt'); b = os.path.join(part_dir, 'trajectory.pt')
+            repeat = os.path.join(repeat_dir, 'trajectory.pt')
+            audit = audit_runs(a, repeat, b)
+            self.assertEqual(audit['verdict'], 'match', audit)
+            self.assertGreater(audit['restart']['final']['valid_actor_samples'][1], 0)
+            restored_path = os.path.join(part_dir, 'audit_restored_round_0001.pt')
+            restored_state = torch.load(restored_path, map_location='cpu')
+            restored_state['mesh_scheduler']['last_epoch'] += 1
+            torch.save(restored_state, restored_path)
+            audit = audit_runs(a, repeat, b)
+            self.assertEqual(audit['verdict'], 'restored_state_differs_from_saved_round_1')
+            restored_state['mesh_scheduler']['last_epoch'] -= 1
+            torch.save(restored_state, restored_path)
             result = compare_runs(a, b)
             self.assertTrue(result['match'], result['failures'])
             self.assertEqual(result['global_steps'], [8, 8])
@@ -160,6 +182,21 @@ class UVPPOTest(unittest.TestCase):
             different = compare_runs(a, altered)
             self.assertFalse(different['match'])
             self.assertTrue(any(x['field'].startswith('policy') for x in different['failures']))
+            changed['transitions'][0]['actions'][0] = not changed['transitions'][0]['actions'][0]
+            torch.save(changed, repeat)
+            audit = audit_runs(a, repeat, b)
+            self.assertEqual(audit['verdict'], 'uninterrupted_repeat_or_pre_stop_divergence')
+            self.assertTrue(any('actions' in x['field'] for x in audit['uninterrupted_repeat']['final']['exact_failures']))
+
+            from nerf.refinement_rl import file_sha256
+            different_bootstrap = os.path.join(root, 'different_bootstrap.pt')
+            torch.save(torch.load(shared, map_location='cpu'), different_bootstrap)
+            changed['config']['checkpoint'] = different_bootstrap
+            changed['config']['checkpoint_sha256'] = file_sha256(different_bootstrap)
+            torch.save(changed, altered)
+            with self.assertRaisesRegex(ValueError, 'identical bootstrap bytes'):
+                compare_runs(a, altered)
+
 
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:

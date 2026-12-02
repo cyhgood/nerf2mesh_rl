@@ -156,6 +156,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_observation_graph', action='store_true', help='record sparse face graphs in multi-round training and evaluation; policy stays MLP')
     parser.add_argument('--refine_graph_self_loops', action='store_true', help='add explicitly marked self loops to recorded observation graphs')
     parser.add_argument('--refine_stop_after_round', type=int, default=0, help='UV PPO: stop after this global refinement round with an open checkpoint')
+    parser.add_argument('--refine_uv_resume_audit', action='store_true',
+                        help='record starting, per-round and restored UV PPO states for resume verification')
     parser.add_argument('--refine_multiround_rounds', type=int, default=3, help='maximum topology updates in this invocation')
     parser.add_argument('--refine_multiround_horizon', type=int, default=3, help='number of updates per truncated return segment')
     parser.add_argument('--refine_silhouette_radius', type=float, default=8.0, help='maximum pixel distance for assigning uncovered target silhouette to a face')
@@ -187,7 +189,7 @@ if __name__ == '__main__':
     parser.add_argument('--refine_gradient_ema_beta', type=float, default=0.9, help='vertex gradient EMA decay')
     parser.add_argument('--refine_gradient_ema_warmup_steps', type=int, default=0, help='optimization steps used to initialize vertex gradient EMA before the first refinement')
     parser.add_argument('--refine_reinitialize_legacy_policy', action='store_true', help='reinitialize incompatible completed legacy policy and vertex EMA')
-    parser.add_argument('--refine_multiround_resume', type=str, default='', help='resume trajectory checkpoint')
+    parser.add_argument('--refine_multiround_resume', type=str, default='', help='resume a trajectory or start from a saved PPO bootstrap')
     parser.add_argument('--refine_fft_short_eval', action='store_true', help='evaluate FFT policy and baselines from a saved bootstrap')
     parser.add_argument('--refine_fft_no_refine_reference', default='', help='existing FFT comparison directory; run only continuous no-refine control')
     parser.add_argument('--refine_fft_bootstrap', default='', help='matching Stage 1 PPO bootstrap checkpoint')
@@ -255,6 +257,8 @@ if __name__ == '__main__':
         if opt.ckpt == 'scratch' and os.path.isdir(opt.workspace) and os.listdir(opt.workspace):
             parser.error('Use a new empty workspace for a scratch full Stage 1 comparison')
 
+    if opt.refine_uv_resume_audit and (not opt.stage1_uv_joint or not opt.refine_multiround_resume):
+        parser.error('--refine_uv_resume_audit requires UV PPO and a saved bootstrap or trajectory')
     if opt.refine_stop_after_round and (not opt.stage1_uv_joint or opt.refine_stop_after_round < 1 or
                                         opt.refine_stop_after_round >= opt.refine_multiround_horizon):
         parser.error('--refine_stop_after_round requires UV PPO and must be less than the horizon')
