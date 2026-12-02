@@ -1,0 +1,228 @@
+"""Short, independent continuations of one joint UV Stage 1 bootstrap."""
+import hashlib
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from nerf.refinement_candidates import CategoricalFaceDecisions, remap_vertex_ema, visibility_counts
+from nerf.refinement_experiment import _train_branch
+from nerf.refinement_fft import add_fft_features
+from nerf.refinement_gnn import RankedFFTFacePolicy, policy_graph_state
+from nerf.refinement_graph import build_face_graph
+from nerf.refinement_multibranch import _save_json, full_frame_metrics, load_trajectory_policy
+from nerf.refinement_multiround import _areas, _observe_silhouette
+from nerf.refinement_rl import file_sha256
+from nerf.stage1_topology_checkpoint import capture_topology
+from nerf.uv_refinement import capture_uv_state, refine_uv_transaction, restore_uv_bootstrap
+
+
+_LIVE_STATE_KEYS = ('model', 'stage1_topology', 'uv_state', 'mesh_optimizer',
+                    'mesh_scheduler', 'scaler', 'global_step')
+
+
+def _state_hash(value):
+    """Hash contents without depending on serialized tensor storage identities."""
+    digest = hashlib.sha256()
+
+    def visit(item):
+        if torch.is_tensor(item):
+            tensor = item.detach().cpu().contiguous()
+            visit(('tensor', str(tensor.dtype), tuple(tensor.shape)))
+            digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
+        elif isinstance(item, np.ndarray):
+            visit(('array', str(item.dtype), item.shape))
+            digest.update(item.tobytes())
+        elif isinstance(item, dict):
+            visit(('dict', len(item)))
+            for key in sorted(item):
+                visit(key)
+                visit(item[key])
+        elif isinstance(item, (tuple, list)):
+            digest.update(json.dumps([type(item).__name__, len(item)]).encode())
+            for child in item:
+                visit(child)
+        else:
+            digest.update(json.dumps([item], allow_nan=False).encode())
+
+    visit(value)
+    return digest.hexdigest()
+
+
+def _live_state(trainer):
+    model = trainer.model
+    return dict(model=model.state_dict(), stage1_topology=capture_topology(model),
+                uv_state=capture_uv_state(model), mesh_optimizer=trainer.optimizer.state_dict(),
+                mesh_scheduler=trainer.lr_scheduler.state_dict(), scaler=trainer.scaler.state_dict(),
+                global_step=trainer.global_step)
+
+
+def _parameter_change(before, after):
+    delta = (after.detach() - before).abs()
+    if not torch.isfinite(delta).all():
+        raise RuntimeError('Nonfinite result in UV short evaluation')
+    return {'changed_values': int(torch.count_nonzero(delta).item()), 'max_abs': float(delta.max().item()) if delta.numel() else 0.}
+
+
+def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
+    model = trainer.model
+    observations = _observe_silhouette(trainer, dataset, views, training_dataset=True,
+                                       fft_cutoff=policy.fft_cutoff if method == 'fft_ppo' else None)
+    sums, pixels, counts = visibility_counts(observations, len(model.triangles))
+    vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
+    triangles = model.triangles.cpu().numpy()
+    settings = policy.candidate_settings
+    if method == 'fft_ppo':
+        graph, ids, features, _ = build_face_graph(
+            vertices, triangles, sums, pixels, counts, len(views), vertex_state['ema'], vertex_state['seen'],
+            budget, budget, settings['fraction'], settings['min_area'], settings['self_loops'])
+        add_fft_features(graph, observations, policy.fft_cutoff)
+        decisions = CategoricalFaceDecisions(policy, ids, features, budget, policy_graph_state(graph),
+                                             deterministic=True, allow_stop=policy.allow_stop)
+        return ids, decisions
+    areas = _areas(vertices, triangles)
+    ids = np.flatnonzero((pixels > 0) & np.isfinite(sums) & np.isfinite(areas) & (areas > settings['min_area']))
+    if method == 'high_error':
+        return ids[np.lexsort((ids, -(sums[ids] / pixels[ids])))], None
+    return rng.permutation(ids), None
+
+
+def _refine(trainer, order, decisions, budget, vertex_state):
+    model = trainer.model
+    if not len(order):
+        return 0, 0, None
+    optimizer = trainer.optimizer
+    old_vertex = model.vertices_offsets
+    untouched = [(p, optimizer.state.get(p)) for group in optimizer.param_groups
+                 for p in group['params'] if p is not old_vertex]
+    scheduler_hash = _state_hash(trainer.lr_scheduler.state_dict())
+    candidates = np.zeros(len(model.triangles), dtype=bool)
+    candidates[order] = True
+    result = refine_uv_transaction(model, optimizer, candidates, candidate_order=order,
+                                   max_added_faces=budget, decision_fn=decisions)
+    live = {id(p) for group in optimizer.param_groups for p in group['params']}
+    if (_state_hash(trainer.lr_scheduler.state_dict()) != scheduler_hash or
+            any(id(p) not in live or optimizer.state.get(p) is not state for p, state in untouched)):
+        raise RuntimeError('UV refinement modified scheduler or unrelated optimizer state')
+    event = result['event']
+    actual = len(model.triangles) - len(candidates)
+    if not 0 <= actual <= budget or actual != event['added_faces']:
+        raise RuntimeError('UV topology does not match the recorded face budget')
+    vertex_state['ema'], vertex_state['seen'], _ = remap_vertex_ema(
+        vertex_state['ema'], vertex_state['seen'], event, len(model.vertices))
+    return actual, event['considered_count'], result['optimizer_migration']
+
+
+def run_uv_comparison(trainer, train_data, val_data, checkpoint):
+    opt, model = trainer.opt, trainer.model
+    rounds, steps, budget = opt.refine_multibranch_rounds, opt.refine_experiment_steps, opt.refine_face_budget
+    seeds = opt.refine_random_seeds
+    selection, evaluation = opt.refine_selection_views, opt.refine_evaluation_views
+    if min(rounds, steps, budget) < 1 or len(seeds) != 1 or not 0 <= seeds[0] < 2**32:
+        raise ValueError('UV evaluation requires positive rounds, steps and budget and one valid random seed')
+    for dataset, views in ((train_data, selection), (val_data, evaluation)):
+        if (dataset.images is None or not views or len(set(views)) != len(views) or
+                any(not 0 <= i < len(dataset.poses) for i in views)):
+            raise ValueError('UV evaluation requires unique training selection and validation views with ground truth')
+
+    bootstrap_hash, mesh_hash, policy_hash = map(file_sha256, (opt.refine_fft_bootstrap, opt.mesh, opt.refine_multibranch_policy))
+    policy = load_trajectory_policy(opt.refine_multibranch_policy, bootstrap_hash, mesh_hash)
+    if not isinstance(policy, RankedFFTFacePolicy):
+        raise ValueError('UV evaluation requires a fixed FFT PPO actor')
+    actor_hash = _state_hash(policy.state_dict())
+    rng = np.random.RandomState(seeds[0])
+    step_seeds = [(opt.seed + i) % 2**32 for i in range(rounds)]
+    samples = [np.random.RandomState(seed).choice(len(train_data.poses), steps).tolist() for seed in step_seeds]
+
+    output = opt.refine_experiment_output
+    os.makedirs(output, exist_ok=False)
+    report = {
+        'bootstrap_sha256': bootstrap_hash, 'initial_mesh_sha256': mesh_hash,
+        'stage0_sha256': checkpoint['stage0_sha256'], 'policy_checkpoint_sha256': policy_hash,
+        'policy_weights_sha256': actor_hash, 'policy_selection': 'greedy categorical FFT with checkpoint stop setting',
+        'uv_state_version': checkpoint['uv_state']['version'], 'atlas_size': opt.stage1_uv_atlas_size,
+        'appearance': 'float UV base logits and directional coefficients',
+        'selection_views': list(selection), 'selection_split': 'train',
+        'evaluation_views': list(evaluation), 'evaluation_split': 'val',
+        'training_indices': samples, 'training_seeds': step_seeds, 'initial_global_step': checkpoint['global_step'],
+        'per_round_face_budget': budget, 'rounds': rounds, 'steps_per_round': steps, 'random_seed': seeds[0],
+        'metrics': {'rgb_error': 'full-frame pixel-weighted RGB SmoothL1',
+                    'silhouette_error': 'full-frame pixel-weighted absolute alpha error',
+                    'gradient_error': 'Sobel SmoothL1 on fixed validation target foreground, reporting only'},
+        'optimizer': 'restore checkpoint Adam, scheduler, and scaler once per branch; keep instances across rounds',
+        'vertex_ema': 'checkpoint vertex EMA' if 'vertex_gradient_state' in checkpoint else 'zeros with unseen mask',
+        'branches': {},
+    }
+    expected = {key: _state_hash(checkpoint[key]) for key in _LIVE_STATE_KEYS}
+    opt.refine = False  # Only the explicit UV topology transaction may refine.
+    for method in ('fft_ppo', 'high_error', 'random', 'no_refine'):
+        restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
+        initial = {key: _state_hash(value) for key, value in _live_state(trainer).items()}
+        if initial != expected:
+            raise RuntimeError('UV branch did not restore identical starting state: ' + method)
+        optimizer, scheduler, scaler = trainer.optimizer, trainer.lr_scheduler, trainer.scaler
+        vertex_state = checkpoint.get('vertex_gradient_state', {})
+        vertex_state = {key: np.asarray(vertex_state.get(key, default), dtype=default.dtype).copy()
+                        for key, default in (('ema', np.zeros(len(model.vertices))),
+                                             ('seen', np.zeros(len(model.vertices), dtype=bool)))}
+        if (any(value.shape != (len(model.vertices),) for value in vertex_state.values()) or
+                not np.isfinite(vertex_state['ema']).all()):
+            raise ValueError('UV bootstrap vertex EMA does not match its mesh')
+        initial_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
+        initial_topology = _state_hash((model.triangles, model.uv_faces, model.uv_vertices))
+        if method == 'fft_ppo':
+            baseline = _observe_silhouette(trainer, val_data, evaluation, texture=True, texture_target_mask=True)
+            shapes, masks = [x[4] for x in baseline], [x[9].copy() for x in baseline]
+            report['initial_metrics'] = full_frame_metrics(baseline, evaluation, shapes, masks)
+            del baseline
+        branch = {'initial_state_sha256': initial, 'initial_topology_sha256': initial_topology, 'rounds': []}
+        for index, (indices, seed) in enumerate(zip(samples, step_seeds), start=1):
+            actual, considered, migration = 0, 0, None
+            if method != 'no_refine':
+                order, decisions = _select(trainer, train_data, selection, method, policy, vertex_state, budget, rng)
+                actual, considered, migration = _refine(trainer, order, decisions, budget, vertex_state)
+            before_offsets = model.vertices_offsets.detach().clone()
+            current_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
+            scheduler_epoch = scheduler.last_epoch
+            if trainer.device.type == 'cuda':
+                torch.cuda.synchronize(trainer.device)
+            started = time.perf_counter()
+            _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],
+                          reset_optimizer=False)
+            if trainer.device.type == 'cuda':
+                torch.cuda.synchronize(trainer.device)
+            training_seconds = time.perf_counter() - started
+            if ((trainer.optimizer, trainer.lr_scheduler, trainer.scaler) != (optimizer, scheduler, scaler) or
+                    scheduler.last_epoch != scheduler_epoch + steps or
+                    trainer.global_step != checkpoint['global_step'] + index * steps):
+                raise RuntimeError('UV training did not preserve optimizer and scheduler continuity')
+            observations = _observe_silhouette(trainer, val_data, evaluation, texture=True, texture_target_mask=True)
+            topology_hash = _state_hash((model.triangles, model.uv_faces, model.uv_vertices))
+            if method == 'no_refine' and topology_hash != initial_topology:
+                raise RuntimeError('No-refine branch changed topology')
+            branch['rounds'].append({
+                'round': index, 'global_step': trainer.global_step, 'faces': len(model.triangles),
+                'vertices': len(model.vertices), 'actual_added_faces': actual, 'considered_faces': considered,
+                'unused_face_budget': budget - actual if method != 'no_refine' else None,
+                'optimizer_migration': migration, 'scheduler_epoch': scheduler.last_epoch,
+                'learning_rates': [group['lr'] for group in optimizer.param_groups],
+                'topology_sha256': topology_hash, 'training_seconds': training_seconds,
+                'vertex_offset_update': _parameter_change(before_offsets, model.vertices_offsets),
+                'atlas_update': {name: _parameter_change(current_atlas[name], value)
+                                 for name, value in model.uv_appearance.named_parameters()},
+                'metrics': full_frame_metrics(observations, evaluation, shapes, masks),
+            })
+        branch['final'] = branch['rounds'][-1]
+        branch['total_added_faces'] = sum(row['actual_added_faces'] for row in branch['rounds'])
+        branch['total_training_seconds'] = sum(row['training_seconds'] for row in branch['rounds'])
+        branch['atlas_update_from_bootstrap'] = {name: _parameter_change(initial_atlas[name], value)
+                                                for name, value in model.uv_appearance.named_parameters()}
+        report['branches'][method] = branch
+        trainer.log('[INFO] Joint UV evaluation branch {} completed'.format(method))
+    report['policy_unchanged'] = _state_hash(policy.state_dict()) == actor_hash
+    if not report['policy_unchanged']:
+        raise RuntimeError('Fixed FFT actor changed during evaluation')
+    _save_json(os.path.join(output, 'uv_short_evaluation.json'), report)
+    return report

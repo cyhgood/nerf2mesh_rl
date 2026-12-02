@@ -40,6 +40,26 @@ def prepare_options(opt):
     if checkpoint.get('stage') != 1 or any(k not in checkpoint for k in
             ('stage1_topology', 'model', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'global_step')):
         raise ValueError('Bootstrap lacks consistent model, topology, optimizer, scheduler or scaler')
+    uv_mode = getattr(opt, 'refine_uv_short_eval', False)
+    if uv_mode:
+        from nerf.uv_refinement import UV_STATE_VERSION, _mesh_fingerprint, validate_uv_checkpoint
+        uv_config = config.get('uv_joint', {})
+        if (uv_config.get('version') != UV_STATE_VERSION or
+                checkpoint.get('uv_state', {}).get('version') != UV_STATE_VERSION or
+                trajectory.get('uv_state', {}).get('version') != UV_STATE_VERSION or
+                not isinstance(uv_config.get('atlas_size'), int) or uv_config['atlas_size'] < 2):
+            raise ValueError('Evaluation requires matching UV bootstrap and FFT PPO trajectory versions')
+        if not trajectory.get('completed') or not config.get('ppo') or config.get('policy_objective') != 'categorical_ppo_face_lineage_v1':
+            raise ValueError('Evaluation requires a completed FFT PPO trajectory')
+        opt.stage1_uv_atlas_size = uv_config['atlas_size']
+        validate_uv_checkpoint(checkpoint, opt.stage1_uv_atlas_size)
+        validate_uv_checkpoint(trajectory, opt.stage1_uv_atlas_size)
+        for source, topology in ((checkpoint, checkpoint['stage1_topology']), (trajectory, trajectory)):
+            if (any(key not in topology for key in ('vertices', 'triangles')) or
+                    source['uv_state']['mesh_sha256'] != _mesh_fingerprint(topology['vertices'], topology['triangles'])):
+                raise ValueError('UV checkpoint geometry fingerprint mismatch')
+    elif 'uv_state' in checkpoint or 'uv_joint' in config:
+        raise ValueError('Use --refine_uv_short_eval for a UV bootstrap and trajectory')
     settings = config.get('options', {})
     if settings.get('path') and os.path.realpath(opt.path) != os.path.realpath(settings['path']):
         raise ValueError('Evaluation dataset path does not match policy training configuration')
@@ -54,6 +74,15 @@ def prepare_options(opt):
             setattr(opt, key, copy.deepcopy(settings[key]))
     if getattr(opt, 'lambda_image_grad', 0) != 0 or getattr(opt, 'lambda_texture_weighted_grad', 0) != 0:
         raise ValueError('FFT evaluation requires zero image-gradient optimization losses')
+    if uv_mode:
+        trained_format = settings.get('data_format', 'nerf')
+        if opt.data_format != trained_format:
+            raise ValueError('Evaluation data format must match the policy training configuration')
+        if opt.bound > 1 or opt.ind_dim != 0 or opt.contract:
+            raise ValueError('UV evaluation requires the bounded single-cascade model without individual codes')
+        opt.stage1_uv_joint = True
+        opt.refine_experiment_steps = opt.refine_experiment_steps or 100
+        opt.refine_face_budget = opt.refine_face_budget or 750
     opt.seed = int(config['seed'])
     opt.ckpt = 'scratch'
     opt.stage = 1; opt.train_split = 'train'; opt.stage1_short_compare = False

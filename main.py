@@ -190,6 +190,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_gradient_ema_warmup_steps', type=int, default=0, help='optimization steps used to initialize vertex gradient EMA before the first refinement')
     parser.add_argument('--refine_reinitialize_legacy_policy', action='store_true', help='reinitialize incompatible completed legacy policy and vertex EMA')
     parser.add_argument('--refine_multiround_resume', type=str, default='', help='resume a trajectory or start from a saved PPO bootstrap')
+    parser.add_argument('--refine_uv_short_eval', action='store_true',
+                        help='compare fixed FFT PPO and baselines with joint UV geometry and atlas optimization')
     parser.add_argument('--refine_fft_short_eval', action='store_true', help='evaluate FFT policy and baselines from a saved bootstrap')
     parser.add_argument('--refine_fft_no_refine_reference', default='', help='existing FFT comparison directory; run only continuous no-refine control')
     parser.add_argument('--refine_fft_bootstrap', default='', help='matching Stage 1 PPO bootstrap checkpoint')
@@ -222,7 +224,21 @@ if __name__ == '__main__':
     if opt.refine_fft_no_refine_reference and not opt.refine_fft_short_eval:
         parser.error('--refine_fft_no_refine_reference requires --refine_fft_short_eval')
     fft_eval_bootstrap = None
-    if opt.refine_fft_short_eval:
+    if opt.refine_uv_short_eval:
+        if (opt.refine_fft_short_eval or opt.refine_multiround or opt.refine_rl or opt.test or opt.gui or opt.O or
+                opt.stage1_short_compare or opt.stage1_full_report or opt.stage1_fixed_policy or
+                opt.stage1_resume_checkpoint or opt.stage1_recovery_checkpoint or opt.stage1_recovery_output or
+                opt.refine_multiround_resume or opt.refine_multibranch_compare_policy or opt.refine_compare_random or
+                opt.refine_rl_eval or opt.refine_loss_gradient_diagnostics or opt.refine_face_gradient_diagnostics or
+                opt.refine_observation_graph or opt.refine_stop_after_round or opt.refine_multibranch_total_budget):
+            parser.error('UV short evaluation requires a standalone evaluation run using bootstrap settings and a per-round budget')
+        import os
+        if (not opt.refine_experiment_output or os.path.lexists(opt.refine_experiment_output) or
+                os.path.lexists(opt.workspace) or
+                os.path.commonpath([os.path.realpath(opt.workspace), os.path.realpath(opt.refine_experiment_output)]) ==
+                os.path.realpath(opt.refine_experiment_output)):
+            parser.error('Provide a new --workspace and a distinct new --refine_experiment_output')
+    if opt.refine_fft_short_eval or opt.refine_uv_short_eval:
         from nerf.refinement_fft_evaluation import prepare_options
         fft_eval_bootstrap = prepare_options(opt)
 
@@ -262,7 +278,7 @@ if __name__ == '__main__':
     if opt.refine_stop_after_round and (not opt.stage1_uv_joint or opt.refine_stop_after_round < 1 or
                                         opt.refine_stop_after_round >= opt.refine_multiround_horizon):
         parser.error('--refine_stop_after_round requires UV PPO and must be less than the horizon')
-    if opt.stage1_uv_joint and (opt.stage != 1 or opt.refine_update_method != 'ppo' or not opt.refine_multiround or
+    if opt.stage1_uv_joint and not opt.refine_uv_short_eval and (opt.stage != 1 or opt.refine_update_method != 'ppo' or not opt.refine_multiround or
                                not opt.refine_rl or opt.refine_mode != 'local' or opt.bound > 1 or opt.ind_dim != 0 or
                                opt.refine_ppo_bootstrap_steps < 1 or opt.stage1_short_compare or opt.ckpt != 'scratch' or
                                opt.stage1_uv_atlas_size < 2 or opt.refine_gradient_ema_warmup_steps != 0):
@@ -427,7 +443,7 @@ if __name__ == '__main__':
         scheduler = lambda optimizer: optim.lr_scheduler.LambdaLR(optimizer, lambda iter: 0.1 ** min(iter / opt.iters, 1))
 
         trainer = Trainer('ngp', opt, model, device=device, workspace=opt.workspace, optimizer=optimizer, criterion=criterion, ema_decay=0.95 if opt.stage == 0 else None, fp16=opt.fp16, lr_scheduler=scheduler, scheduler_update_every_step=True, use_checkpoint=opt.ckpt, eval_interval=eval_interval, save_interval=save_interval)
-        if opt.stage1_uv_joint and not opt.refine_multiround_resume:
+        if opt.stage1_uv_joint and not opt.refine_uv_short_eval and not opt.refine_multiround_resume:
             from nerf.uv_refinement import initialize_uv_joint
             trainer.uv_joint_initialization = initialize_uv_joint(trainer.model, opt.stage1_uv_atlas_size)
             trainer.optimizer = trainer.optimizer_fn(trainer.model)
@@ -444,6 +460,11 @@ if __name__ == '__main__':
         
         else:
             valid_loader = NeRFDataset(opt, device=device, type='val').dataloader()
+
+            if opt.refine_uv_short_eval:
+                from nerf.refinement_uv_evaluation import run_uv_comparison
+                run_uv_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap)
+                raise SystemExit(0)
 
             if opt.refine_fft_short_eval:
                 from nerf.refinement_fft_evaluation import run_fft_comparison

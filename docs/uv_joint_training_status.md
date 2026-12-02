@@ -193,3 +193,53 @@ Canonical order removes sensitivity to candidate permutations when membership
 and per-face scores are unchanged. The round-one RGB observation and UV atlas
 drift still require investigation. The audit continues to report exact
 differences in membership, sampled actions, and topology.
+
+### Short joint UV evaluation
+
+Use a completed FFT PPO trajectory and the exact joint UV bootstrap that
+started its training. Both files, their original Stage 0 checkpoint and input
+mesh, and the original dataset path must be available. Use trusted
+checkpoints.
+
+```bash
+conda activate nerf2mesh39
+source_dir=/home/cyh/projects/lego_uv_ppo_smoke_results
+data=/home/cyh/projects/nerf2mesh/data/nerf_synthetic/lego
+root=$(mktemp -d /home/cyh/projects/lego_uv_short_eval.XXXXXX)
+python main.py "$data" \
+  --refine_uv_short_eval \
+  --refine_fft_bootstrap "$source_dir/bootstrap_stage1.pt" \
+  --refine_multibranch_policy "$source_dir/trajectory.pt" \
+  --workspace "$root/workspace" \
+  --refine_experiment_output "$root/results" \
+  --refine_multibranch_rounds 3 --refine_experiment_steps 100 \
+  --refine_face_budget 750 --refine_random_seeds 0
+```
+
+The report is `results/uv_short_evaluation.json`. All branches restore and
+hash the same model, geometry, UV state, Adam, LR scheduler, scaler and step,
+then use the same training-index and round-seed sequences. Each branch keeps
+its restored optimizer and scheduler through all rounds. A split uses the UV
+transaction and records its Adam migration, actual added faces and unused
+budget. The no-refine branch keeps its face indices and UV topology fixed.
+The report includes held-out validation RGB SmoothL1, alpha MAE and Sobel
+error on a fixed target mask, training-only wall time, learning rates,
+vertex-offset updates, atlas updates and a fixed actor weight hash.
+
+The FFT branch greedily uses the frozen actor's categorical scores and honors
+its configured stop action. RGB-error and random controls order all eligible
+observed faces, while FFT PPO uses the area top 50%. Face caps are per round
+and actual face counts can differ. Every branch trains with the losses and
+renderer settings from the bootstrap's policy configuration. Sobel is an
+evaluation metric only. CUDA execution may exhibit the floating-point drift
+described above.
+
+The command shows the default 3 rounds, 100 steps per round, up to 750 new
+faces per refinement round and one random seed (0). Use
+`--refine_selection_views` for training-split view IDs and
+`--refine_evaluation_views` for validation-split view IDs. When omitted,
+both lists come from the trajectory. Use `--data_format` if needed to match
+the source configuration. This entry supports one bounded cascade, RGBA
+ground truth, Adam, and UV-compatible FFT PPO checkpoints. It produces metrics
+only and does not export meshes or save or resume branch checkpoints. Supply
+new workspace and output paths and omit `-O` so bootstrap settings are used.

@@ -1,8 +1,4 @@
-"""Validated UV topology and Adam migration primitives for local edge splits.
-
-These helpers are deliberately not wired into Stage 1 until UV rendering,
-checkpointing and end-to-end optimizer migration are implemented together.
-"""
+"""UV topology, appearance, and Adam migration for joint Stage 1 refinement."""
 import copy
 import numpy as np
 import torch
@@ -449,3 +445,27 @@ def validate_uv_optimizer(optimizer, model):
         for parameter in getattr(model, name).parameters():
             if parameter.requires_grad or any(p is parameter for p in params):
                 raise ValueError('Original color network is not frozen and excluded: ' + name)
+
+
+def restore_uv_bootstrap(trainer, checkpoint, resolution):
+    """Restore one independent continuation, including live optimizer state."""
+    from nerf.stage1_topology_checkpoint import restore_topology
+
+    model = trainer.model
+    validate_uv_checkpoint(checkpoint, resolution)
+    topology = checkpoint['stage1_topology']
+    if len(topology['v_cumsum']) != 2 or len(topology['f_cumsum']) != 2:
+        raise ValueError('UV bootstrap requires exactly one mesh cascade')
+    restore_topology(model, copy.deepcopy(topology), checkpoint['model']['vertices_offsets'], trainer.device)
+    restore_uv_state(model, checkpoint['uv_state'])
+    freeze_color_networks(model)
+    model.uv_joint_enabled = True
+    model.refinement_event = None
+    model.load_state_dict(checkpoint['model'], strict=True)
+    trainer.optimizer = trainer.optimizer_fn(model)
+    trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+    trainer.optimizer.load_state_dict(copy.deepcopy(checkpoint['mesh_optimizer']))
+    trainer.lr_scheduler.load_state_dict(copy.deepcopy(checkpoint['mesh_scheduler']))
+    validate_uv_optimizer(trainer.optimizer, model)
+    trainer.scaler.load_state_dict(copy.deepcopy(checkpoint['scaler']))
+    trainer.global_step = int(checkpoint['global_step'])

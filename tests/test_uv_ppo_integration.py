@@ -218,6 +218,103 @@ class UVPPOTest(unittest.TestCase):
                 compare_runs(a, altered)
 
 
+    def test_short_uv_evaluation_restores_and_continues_each_branch(self):
+        from nerf.refinement_experiment import _train_branch
+        from nerf.refinement_fft_evaluation import prepare_options
+        from nerf.refinement_fft import FFT_FEATURE_VERSION, FFT_POLICY_VERSION, FFT_REWARD_VERSION
+        from nerf.refinement_gnn import RankedFFTFacePolicy
+        from nerf.refinement_candidates import FEATURE_VERSION
+        from nerf.refinement_rl import file_sha256
+        from nerf.refinement_uv_evaluation import _live_state, run_uv_comparison
+
+        class WideDataset(Dataset):
+            def collate(self, index):
+                return {'index': index[0], 'images': torch.ones(3, 3, 4), 'H': 3, 'W': 3}
+
+        with tempfile.TemporaryDirectory() as root:
+            stage0, mesh, bootstrap_path, policy_path, output = (
+                os.path.join(root, filename) for filename in
+                ('stage0', 'mesh', 'bootstrap.pt', 'trajectory.pt', 'result'))
+            for path in (stage0, mesh):
+                with open(path, 'w') as file:
+                    file.write(path)
+            obj = self.trainer(output, bootstrap_path, mesh)
+            model, opt = obj.model, obj.opt
+            training_indices = []
+            def render(data):
+                self.assertTrue(model.uv_joint_enabled)
+                self.assertTrue(all(not p.requires_grad for p in model.color_net.parameters()))
+                model.triangles_errors_id = torch.arange(9).reshape(3, 3) % len(model.triangles)
+                model.refinement_alpha = torch.full((3, 3), .8)
+                rgb = model.uv_appearance.base_logits.sigmoid().mean().expand(3, 3, 3)
+                return rgb, None, torch.ones_like(rgb), None
+            def train(data):
+                training_indices.append(data['index'])
+                rgb, _, _, _ = render(data)
+                loss = ((rgb - .8).square().mean() + (model.vertices_offsets - .1).square().mean() +
+                        (model.uv_appearance.direction_coefficients - .1).square().mean())
+                return None, None, loss
+            obj.eval_step, obj.train_step = render, train
+            dataset = WideDataset()
+            _train_branch(obj, dataset, [0, 1], 7, reset_optimizer=False)
+            training_indices.clear()
+            bootstrap = dict(_live_state(obj), stage=1, stage0_checkpoint=stage0,
+                             stage0_sha256=file_sha256(stage0), initial_mesh_sha256=file_sha256(mesh))
+            torch.save(bootstrap, bootstrap_path)
+            config = dict(checkpoint_sha256=file_sha256(bootstrap_path), mesh=mesh, mesh_sha256=file_sha256(mesh),
+                          policy_architecture=FFT_POLICY_VERSION, policy_type='gnn', feature_version=FEATURE_VERSION,
+                          texture_feature_version=FFT_FEATURE_VERSION, reward_version=FFT_REWARD_VERSION,
+                          action_mode='categorical', fft_config={'cutoff': .08}, ppo={'epochs': 1},
+                          policy_objective='categorical_ppo_face_lineage_v1',
+                          uv_joint={'version': bootstrap['uv_state']['version'], 'atlas_size': 4},
+                          selection_views=[0], evaluation_views=[1], weights=[1., 1., 0., 0.], seed=42)
+            trajectory = dict(config=config, completed=True, policy=RankedFFTFacePolicy().state_dict(),
+                              uv_state=bootstrap['uv_state'], model=bootstrap['model'],
+                              vertices=bootstrap['stage1_topology']['vertices'],
+                              triangles=bootstrap['stage1_topology']['triangles'])
+            torch.save(trajectory, policy_path)
+            opt.refine_uv_short_eval = True
+            opt.refine_fft_bootstrap, opt.refine_multibranch_policy = bootstrap_path, policy_path
+            opt.path, opt.data_format, opt.bound, opt.ind_dim, opt.contract = root, 'nerf', 1, 0, False
+            opt.refine_selection_views = opt.refine_evaluation_views = None
+            opt.refine_multibranch_rounds, opt.refine_random_seeds = 3, [0]
+            opt.refine_face_budget, opt.refine_experiment_steps = 2, 2
+            with self.assertRaisesRegex(ValueError, 'policy training origin'):
+                torch.save(dict(trajectory, config=dict(config, checkpoint_sha256='wrong')), policy_path)
+                prepare_options(opt)
+            with self.assertRaisesRegex(ValueError, 'versions'):
+                torch.save(dict(trajectory, uv_state=dict(bootstrap['uv_state'], version='wrong')), policy_path)
+                prepare_options(opt)
+            torch.save(trajectory, policy_path)
+            policy_digest = file_sha256(policy_path)
+            checkpoint = prepare_options(opt)
+            report = run_uv_comparison(obj, dataset, dataset, checkpoint)
+            self.assertTrue(report['policy_unchanged'])
+            schedule = sum(report['training_indices'], [])
+            self.assertEqual(training_indices, schedule * 4)
+            branches = report['branches']
+            baseline = branches['no_refine']
+            self.assertEqual(baseline['total_added_faces'], 0)
+            self.assertEqual({row['topology_sha256'] for row in baseline['rounds']},
+                             {baseline['initial_topology_sha256']})
+            for name, branch in branches.items():
+                self.assertEqual(branch['initial_state_sha256'], baseline['initial_state_sha256'])
+                self.assertEqual(branch['final']['global_step'], 8)
+                self.assertEqual(branch['final']['scheduler_epoch'], 8)
+                self.assertGreater(branch['final']['vertex_offset_update']['changed_values'], 0)
+                self.assertGreater(branch['final']['atlas_update']['base_logits']['changed_values'], 0)
+                self.assertGreater(branch['final']['atlas_update']['direction_coefficients']['changed_values'], 0)
+                self.assertIsNotNone(branch['final']['metrics']['overall']['gradient_error'])
+                if name != 'no_refine':
+                    self.assertGreater(branch['total_added_faces'], 0)
+                    for row in branch['rounds']:
+                        self.assertEqual(row['actual_added_faces'] + row['unused_face_budget'], 2)
+                        self.assertIsNotNone(row['optimizer_migration'])
+            self.assertEqual(file_sha256(bootstrap_path), config['checkpoint_sha256'])
+            self.assertEqual(file_sha256(policy_path), policy_digest)
+            with self.assertRaises(FileExistsError):
+                run_uv_comparison(obj, dataset, dataset, checkpoint)
+
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:
             ckpt, mesh = os.path.join(root, 'bootstrap'), os.path.join(root, 'mesh')
