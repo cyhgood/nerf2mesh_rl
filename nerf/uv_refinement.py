@@ -1,0 +1,201 @@
+"""Validated UV topology and Adam migration primitives for local edge splits.
+
+These helpers are deliberately not wired into Stage 1 until UV rendering,
+checkpointing and end-to-end optimizer migration are implemented together.
+"""
+import copy
+import numpy as np
+import torch
+
+
+def remap_split_uv(old_faces, old_uvs, old_uv_faces, new_faces, parents, event):
+    """Propagate a per-corner UV mesh through a recorded local split.
+
+    Output UV face order follows *new_faces*, never an inferred face ordering.
+    Adjacent faces share a UV midpoint only when both their UV endpoint indices
+    agree; duplicated endpoint indices on an atlas seam remain independent.
+    """
+    faces = np.asarray(old_faces)
+    uvs = np.asarray(old_uvs)
+    uv_faces = np.asarray(old_uv_faces)
+    out_faces = np.asarray(new_faces)
+    parent = np.asarray(parents)
+    if (faces.ndim != 2 or faces.shape[1] != 3 or uv_faces.shape != faces.shape or
+            uvs.ndim != 2 or uvs.shape[1] != 2 or out_faces.ndim != 2 or
+            out_faces.shape[1] != 3 or parent.shape != (len(out_faces),)):
+        raise ValueError('Geometry, UV faces and parent map have incompatible shapes')
+    if (not np.issubdtype(faces.dtype, np.integer) or not np.issubdtype(uv_faces.dtype, np.integer) or
+            not np.issubdtype(out_faces.dtype, np.integer) or not np.issubdtype(parent.dtype, np.integer) or
+            np.any(faces < 0) or np.any(uv_faces < 0) or np.any(uv_faces >= len(uvs)) or
+            np.any(parent < 0) or np.any(parent >= len(faces)) or not np.isfinite(uvs).all()):
+        raise ValueError('Invalid geometry indices, UV indices or parent mapping')
+    if any(len(set(map(int, row))) != 3 for row in faces):
+        raise ValueError('Degenerate parent faces cannot be remapped')
+    counts = np.bincount(parent, minlength=len(faces))
+    if np.any((counts != 1) & (counts != 2)):
+        raise ValueError('Each old face must map to one kept face or two children')
+    edges = {}
+    seen_midpoints = set()
+    for record in event.get('edge_events', []):
+        edge = tuple(map(int, record['edge']))
+        midpoint = int(record['midpoint_vertex'])
+        affected = list(map(int, record['affected_faces']))
+        if (len(edge) != 2 or edge[0] == edge[1] or midpoint < 0 or midpoint in seen_midpoints or
+                len(set(affected)) != len(affected) or not affected):
+            raise ValueError('Invalid or duplicate split-edge event')
+        seen_midpoints.add(midpoint)
+        for face in affected:
+            if face < 0 or face >= len(faces) or face in edges or not set(edge).issubset(faces[face]):
+                raise ValueError('Edge event does not match parent geometry')
+            edges[face] = (edge, midpoint)
+    if set(edges) != set(np.flatnonzero(counts == 2)):
+        raise ValueError('Split-edge events and parent mapping disagree')
+    uv_list = [row.copy() for row in uvs]
+    midpoint_map = {}
+    output_uv = np.empty_like(out_faces, dtype=np.int64)
+    child_sets = {face: [] for face in edges}
+    for output_id, (face, geometry) in enumerate(zip(parent, out_faces)):
+        face = int(face)
+        corner_map = {int(g): int(u) for g, u in zip(faces[face], uv_faces[face])}
+        if face in edges:
+            edge, midpoint = edges[face]
+            if midpoint in corner_map:
+                raise ValueError('Split midpoint cannot be an old face vertex')
+            uv_edge = tuple(sorted((corner_map[edge[0]], corner_map[edge[1]])))
+            key = (midpoint, uv_edge)
+            if key not in midpoint_map:
+                midpoint_map[key] = len(uv_list)
+                uv_list.append((uvs[uv_edge[0]] + uvs[uv_edge[1]]) * .5)
+            corner_map[midpoint] = midpoint_map[key]
+            allowed = (set(faces[face]) - set(edge)) | {midpoint}
+            child_sets[face].append(set(map(int, geometry)))
+            if len(set(map(int, geometry))) != 3 or not allowed.issubset(geometry):
+                raise ValueError('Child geometry does not correspond to recorded split')
+        elif set(map(int, geometry)) != set(map(int, faces[face])) or len(set(map(int, geometry))) != 3:
+            raise ValueError('Kept face geometry does not match its parent')
+        try:
+            output_uv[output_id] = [corner_map[int(vertex)] for vertex in geometry]
+        except KeyError as error:
+            raise ValueError('Child geometry references an unexpected vertex') from error
+    for face, children in child_sets.items():
+        edge, midpoint = edges[face]
+        opposite = set(map(int, faces[face])) - set(edge)
+        expected = [opposite | {midpoint, endpoint} for endpoint in edge]
+        if len(children) != 2 or not all(child in children for child in expected):
+            raise ValueError('Split children do not cover both parent half-faces')
+    return np.asarray(uv_list, dtype=uvs.dtype).reshape(-1, 2), output_uv
+
+
+def migrate_adam_vertex_parameter(optimizer, old_parameter, new_parameter, vertex_mapping):
+    """Replace one vertex parameter in-place and preserve all other optimizer state.
+
+    Mapping is [new_vertex_count, 2]: old vertices map to [i, i]; new
+    midpoints map to their two old endpoints. Old Adam moments are copied; new
+    midpoint moments are initialized to zero. The scalar Adam step is shared
+    by the parameter, so new vertices inherit its bias-correction step.
+    Unsupported states fail before mutating the optimizer.
+    """
+    if type(optimizer) not in (torch.optim.Adam, torch.optim.AdamW):
+        raise ValueError('Only standard torch Adam/AdamW state migration is supported')
+    if (old_parameter.ndim != 2 or new_parameter.ndim != 2 or old_parameter.shape[1:] != new_parameter.shape[1:] or
+            old_parameter.device != new_parameter.device or old_parameter.dtype != new_parameter.dtype):
+        raise ValueError('Vertex parameter shapes must match except for the first dimension')
+    old_n, new_n = len(old_parameter), len(new_parameter)
+    mapping = np.asarray(vertex_mapping)
+    if (mapping.shape != (new_n, 2) or not np.issubdtype(mapping.dtype, np.integer) or new_n < old_n or
+            np.any(mapping < 0) or np.any(mapping >= old_n) or
+            not np.array_equal(mapping[:old_n], np.repeat(np.arange(old_n)[:, None], 2, axis=1)) or
+            np.any(mapping[old_n:, 0] == mapping[old_n:, 1])):
+        raise ValueError('Vertex mapping must preserve old indices and identify distinct midpoint endpoints')
+    locations = [(group, i) for group in optimizer.param_groups for i, p in enumerate(group['params']) if p is old_parameter]
+    if len(locations) != 1 or any(p is new_parameter for g in optimizer.param_groups for p in g['params']):
+        raise ValueError('Old vertex parameter must occur exactly once and new parameter must be absent')
+    old_state = optimizer.state.get(old_parameter, {})
+    migrated = {}
+    if old_state and not {'step', 'exp_avg', 'exp_avg_sq'}.issubset(old_state):
+        raise ValueError('Adam vertex state is incomplete')
+    allowed = {'step', 'exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'}
+    if set(old_state) - allowed:
+        raise ValueError('Unsupported Adam state fields: {}'.format(sorted(set(old_state) - allowed)))
+    for key, value in old_state.items():
+        if key == 'step':
+            if torch.is_tensor(value) and value.numel() != 1:
+                raise ValueError('Adam step must be scalar')
+            migrated[key] = value.clone() if torch.is_tensor(value) else copy.deepcopy(value)
+        else:
+            if not torch.is_tensor(value) or value.shape != old_parameter.shape:
+                raise ValueError('Adam moment shape does not match old vertex parameter')
+            moment = torch.zeros_like(new_parameter, dtype=value.dtype, device=value.device)
+            moment[:old_n].copy_(value)
+            migrated[key] = moment
+    group, index = locations[0]
+    group['params'][index] = new_parameter
+    optimizer.state.pop(old_parameter, None)
+    if migrated:
+        optimizer.state[new_parameter] = migrated
+    return {'old_vertices': old_n, 'new_vertices': new_n, 'new_moment_initialization': 'zero',
+            'adam_step': 'shared old parameter step; midpoint bias correction is not reset'}
+
+
+def validate_split_vertex_mapping(old_vertices, new_vertices, event, atol=1e-6):
+    """Prove local split vertices match the recorded old IDs and midpoints."""
+    old = np.asarray(old_vertices)
+    new = np.asarray(new_vertices)
+    if (old.ndim != 2 or old.shape[1] != 3 or new.ndim != 2 or new.shape[1] != 3 or
+            len(new) < len(old) or not np.isfinite(old).all() or not np.isfinite(new).all() or
+            not np.isfinite(atol) or atol < 0):
+        raise ValueError('Invalid vertex geometry or tolerance')
+    if not np.allclose(new[:len(old)], old, rtol=0, atol=atol):
+        raise ValueError('Old vertex order or positions changed during refinement')
+    mapping = np.repeat(np.arange(len(new), dtype=np.int64)[:, None], 2, axis=1)
+    seen = set()
+    for record in event.get('edge_events', []):
+        endpoints = np.asarray(record['edge'])
+        midpoint = int(record['midpoint_vertex'])
+        if (endpoints.shape != (2,) or not np.issubdtype(endpoints.dtype, np.integer) or
+                np.any(endpoints < 0) or np.any(endpoints >= len(old)) or endpoints[0] == endpoints[1] or
+                midpoint < len(old) or midpoint >= len(new) or midpoint in seen):
+            raise ValueError('Invalid edge endpoints or new midpoint index')
+        if not np.allclose(new[midpoint], (old[endpoints[0]] + old[endpoints[1]]) * .5, rtol=0, atol=atol):
+            raise ValueError('New vertex is not the recorded edge midpoint')
+        mapping[midpoint] = endpoints
+        seen.add(midpoint)
+    if seen != set(range(len(old), len(new))):
+        raise ValueError('New vertices are missing explicit midpoint mappings')
+    return mapping
+
+
+class UVAppearance(torch.nn.Module):
+    """Standalone trainable atlas primitive; not yet connected to the renderer.
+
+    UV atlas convention: tensor row zero corresponds to v=0, u=0 is column zero.
+    Linear view basis uses normalized world-space camera-to-surface ray direction
+    (the existing Stage 1 ``rays_d`` convention). RGB is sigmoid(base logits +
+    per-channel dot product of direction with three coefficient channels).
+    """
+    def __init__(self, height, width):
+        super().__init__()
+        if height < 1 or width < 1:
+            raise ValueError('Atlas dimensions must be positive')
+        self.base_logits = torch.nn.Parameter(torch.zeros(1, 3, height, width))
+        self.direction_coefficients = torch.nn.Parameter(torch.zeros(1, 9, height, width))
+
+    def forward(self, uv, directions):
+        import torch.nn.functional as F
+        if uv.ndim != 2 or uv.shape[1] != 2 or directions.shape != (len(uv), 3):
+            raise ValueError('Atlas inputs must be [N,2] UV and [N,3] world directions')
+        if not torch.isfinite(uv).all() or not torch.isfinite(directions).all():
+            raise ValueError('Atlas coordinates and directions must be finite')
+        if torch.any((uv < 0) | (uv > 1)):
+            raise ValueError('UV coordinates must be within [0,1]')
+        norms = torch.linalg.vector_norm(directions, dim=-1, keepdim=True)
+        if torch.any(norms <= 1e-12):
+            raise ValueError('Viewing directions must be nonzero')
+        grid = (uv * 2 - 1).reshape(1, -1, 1, 2)
+        # align_corners=False maps the UV interval to texel boundaries, matching
+        # the conventional normalized texture extent; border avoids black edges.
+        base = F.grid_sample(self.base_logits, grid, mode='bilinear', padding_mode='border',
+                             align_corners=False)[0, :, :, 0].T
+        coeff = F.grid_sample(self.direction_coefficients, grid, mode='bilinear', padding_mode='border',
+                              align_corners=False)[0, :, :, 0].T.reshape(-1, 3, 3)
+        return torch.sigmoid(base + (coeff * (directions / norms).unsqueeze(1)).sum(-1))
