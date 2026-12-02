@@ -1,4 +1,6 @@
+import json
 import os
+from pathlib import Path
 import random
 import tempfile
 import unittest
@@ -117,6 +119,7 @@ class UVPPOTest(unittest.TestCase):
     def test_controlled_stop_three_rounds_and_comparison(self):
         from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
         from scripts.compare_uv_resume import audit_runs, compare_runs
+        from scripts.diagnose_uv_resume import diagnose, diagnose_round, face_ids
         with tempfile.TemporaryDirectory() as root:
             stage0, mesh = os.path.join(root, 'stage0'), os.path.join(root, 'mesh')
             for path in (stage0, mesh):
@@ -156,6 +159,21 @@ class UVPPOTest(unittest.TestCase):
             run_ppo_bootstrap(resume, Dataset(), Dataset())
             a = os.path.join(full_dir, 'trajectory.pt'); b = os.path.join(part_dir, 'trajectory.pt')
             repeat = os.path.join(repeat_dir, 'trajectory.pt')
+            diagnostic = diagnose(Path(full_dir), Path(repeat_dir), 3)
+            json.dumps(diagnostic, allow_nan=False)
+            self.assertTrue(all(item['first_differing_recorded_stage'] is None
+                                for item in diagnostic['rounds'].values()))
+            self.assertEqual(face_ids([1, 2], [2, 1])['classification'], 'order_only')
+            self.assertEqual(face_ids([1, 2], [2, 3])['classification'], 'membership_changed')
+            initial = [torch.load(os.path.join(d, 'audit_round_0000.pt'), map_location='cpu')
+                       for d in (full_dir, repeat_dir)]
+            first = [torch.load(os.path.join(d, 'audit_round_0001.pt'), map_location='cpu')
+                     for d in (full_dir, repeat_dir)]
+            first[1]['uv_state']['appearance']['base_logits'][0, 0, 0, 0] += 1.23e-5
+            round_one = diagnose_round(initial, first)
+            self.assertEqual(round_one['first_differing_recorded_stage'], 'optimized_atlas')
+            self.assertEqual(round_one['candidate_ids']['visible']['classification'], 'identical')
+            self.assertGreater(round_one['stages']['optimized_atlas']['groups']['base_logits']['max_abs'], 0.)
             audit = audit_runs(a, repeat, b)
             self.assertEqual(audit['verdict'], 'match', audit)
             self.assertGreater(audit['restart']['final']['valid_actor_samples'][1], 0)

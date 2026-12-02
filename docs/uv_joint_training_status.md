@@ -135,3 +135,40 @@ down whether differences preceded selection or arose during optimization.
 CUDA rasterization and texture gradients are candidates for investigation if
 the first divergence is in the training outputs. A post-restart difference
 alone does not establish its source.
+
+### Diagnose existing uninterrupted runs
+
+This reads the existing round snapshots on CPU without replaying training.
+Use trusted checkpoints and keep the original bootstrap path accessible so the
+tool can verify its recorded SHA-256.
+
+```bash
+audit_dir=/path/to/lego_uv_resume_audit.XXXXXX
+python scripts/diagnose_uv_resume.py \
+  --continuous "$audit_dir/continuous" \
+  --continuous-repeat "$audit_dir/continuous_repeat" \
+  --output "$audit_dir/uninterrupted_diagnosis.json"
+```
+
+The report distinguishes candidate membership changes from order changes for
+`visible`, `candidate_ids`, and any hybrid subgroups. When input face indices
+match, it reconstructs the areas and shows the area cutoff, membership
+examples, and rank reversals. Area is sorted descending, with ascending
+face ID breaking exact ties. Distinct areas use their computed values without
+rounding. Hybrid texture candidates use descending mean texture error with
+the same ID tie-break. A near tie can cross the cutoff when earlier geometry
+or visibility changes. With different input topology, identical numeric IDs
+may refer to different faces.
+
+For each round, check `first_differing_recorded_stage` and the associated
+field statistics. The saved graph shows aggregate coverage, geometry, RGB
+and texture features. The sampling and subdivision groups show whether a
+difference reached the action order or topology. Loss series are shown only
+when the original run recorded them. The atlas and optimizer groups compare
+the post-training checkpoint exactly and report maximum absolute and relative
+differences. These snapshots did not retain raw raster IDs, barycentrics,
+interpolated UVs, sampled colors, total RGB loss or per-step gradients. If
+the first saved difference is in the updated atlas or optimizer, the
+snapshots alone cannot distinguish the training forward pass, backward pass,
+or optimizer update. An operator-level replay would need to capture those
+intermediates from the same pre-round state and training views.

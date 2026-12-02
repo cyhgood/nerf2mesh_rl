@@ -26,6 +26,12 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(features.shape, (1, 9))
         self.assertEqual(features[0, 4], 1.)
         self.assertEqual(features[0, 7], 1.)
+        # The second face wins when its computed area is larger by one ULP.
+        perturbed = vertices.copy()
+        perturbed[3, 1] = np.nextafter(1., 2.)
+        close_ids, _, _ = candidate_features(perturbed, faces, sums, pixels, views, 2,
+                                             np.zeros(5), np.zeros(5, dtype=bool), 1., .5)
+        np.testing.assert_array_equal(close_ids, [1])
         empty, features, info = candidate_features(vertices, faces, sums, np.zeros(3), views, 2,
                                                   np.zeros(5), np.zeros(5, dtype=bool), 1.)
         self.assertEqual(len(empty), 0)
