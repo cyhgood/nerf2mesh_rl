@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -247,7 +248,10 @@ class UVPPOTest(unittest.TestCase):
                 model.triangles_errors_id = torch.arange(9).reshape(3, 3) % len(model.triangles)
                 model.refinement_alpha = torch.full((3, 3), .8)
                 rgb = model.uv_appearance.base_logits.sigmoid().mean().expand(3, 3, 3)
-                return rgb, None, torch.ones_like(rgb), None
+                target = torch.ones_like(rgb)
+                if getattr(opt, 'refine_uv_perceptual_metrics', False) and data['index'] == 0:
+                    target = target * .75
+                return rgb, None, target, None
             def train(data):
                 training_indices.append(data['index'])
                 rgb, _, _, _ = render(data)
@@ -340,10 +344,30 @@ class UVPPOTest(unittest.TestCase):
                 model.uv_joint_enabled = True
                 return {'resolution': size}
 
+            class MeterStub:
+                def __init__(self, device):
+                    self.clear()
+
+                def clear(self):
+                    self.values = []
+
+                def update(self, prediction, target):
+                    self.values.append((prediction - target).abs().mean())
+                    # Match SSIMMeter's implicit None return.
+
+                def measure(self):
+                    self_test.assertEqual(len(self.values), 1)
+                    return self.values[0]
+
+            self_test = self
+            meters = SimpleNamespace(SSIMMeter=MeterStub, LPIPSMeter=MeterStub)
             reset_pristine()
             opt.refine_uv_atlas_compare = [4, 8]
+            opt.refine_uv_perceptual_metrics = True
+            opt.refine_evaluation_views = [0, 1]
             opt.refine_experiment_output = os.path.join(root, 'atlas-comparison')
-            with mock.patch.object(atlas_comparison, 'unwrap_initial_uv', return_value=(uv, faces, None)) as unwrap, \
+            with mock.patch.dict(sys.modules, {'nerf.utils': meters}), \
+                 mock.patch.object(atlas_comparison, 'unwrap_initial_uv', return_value=(uv, faces, None)) as unwrap, \
                  mock.patch.object(atlas_comparison, 'initialize_uv_joint', side_effect=fake_bake):
                 atlas_report = atlas_comparison.run_atlas_comparison(obj, dataset, dataset, checkpoint)
                 unwrap.assert_called_once()
@@ -351,6 +375,15 @@ class UVPPOTest(unittest.TestCase):
             self.assertNotEqual(first['bootstrap_sha256'], second['bootstrap_sha256'])
             self.assertEqual(set(first['final_metrics']), {'fft_ppo', 'high_error', 'random', 'no_refine'})
             self.assertIn('psnr', first['initial_metrics']['overall'])
+            for resolution in (first, second):
+                for metrics in (resolution['initial_metrics'], *resolution['final_metrics'].values()):
+                    self.assertEqual([row['view_id'] for row in metrics['per_view']], [0, 1])
+                    for name in ('psnr', 'ssim', 'lpips_vgg'):
+                        values = [row[name] for row in metrics['per_view']]
+                        self.assertTrue(np.isfinite(values).all())
+                        self.assertNotEqual(*values)
+                        self.assertTrue(np.isfinite(metrics['overall'][name]))
+                        self.assertAlmostEqual(metrics['overall'][name], float(np.mean(values)))
             self.assertIn('rgb_error', second['rl_improvement_over_no_refine'])
             with open(first['report']) as file:
                 first_run = json.load(file)
@@ -363,6 +396,7 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(file_sha256(bootstrap_path), config['checkpoint_sha256'])
 
             reset_pristine()
+            opt.refine_uv_perceptual_metrics = False
             opt.refine_experiment_output = os.path.join(root, 'atlas-oom')
             def fail_large(model, size, *, uv_layout):
                 if size == 8:

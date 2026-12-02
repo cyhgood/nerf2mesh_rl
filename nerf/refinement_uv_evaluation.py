@@ -181,7 +181,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         row = {'psnr': -10 * float(np.log10(mse)) if mse else None}
         for name, meter in extra_meters.items():
             meter.clear()
-            row[name] = float(meter.update(prediction.float(), target.float()))
+            meter.update(prediction.float(), target.float())
+            row[name] = float(meter.measure())
         rgb_values.append(row)
 
     def evaluate(shapes=None, masks=None):
