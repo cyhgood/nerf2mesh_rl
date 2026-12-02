@@ -347,7 +347,7 @@ def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture
     if fft_detail and (fft_cutoff is None or not getattr(trainer.model, 'uv_joint_enabled', False)):
         raise ValueError('Detail observations require training-view FFT and joint UV rendering')
     neighbors = None
-    if fft_detail and detail_window == 'adjacent':
+    if fft_detail and detail_window != 'same_face':
         from nerf.refinement_fft import detail_face_neighbors
         neighbors = detail_face_neighbors(trainer.model.triangles)
     observations = []
@@ -399,7 +399,7 @@ def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture
                     from nerf.refinement_fft import detail_observation
                     observation += detail_observation(prediction, target, images[..., 3],
                                                       opacity.reshape(h, w), face_ids.reshape(h, w),
-                                                      neighbors=neighbors, return_stats=True)
+                                                      neighbors=neighbors, return_stats=True, window=detail_window)
             observations.append(observation)
     return observations
 

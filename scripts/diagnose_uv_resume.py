@@ -110,7 +110,7 @@ def observation(transition):
     graph = transition.get('policy_graph') or {}
     values = {key: graph[key] for key in ('node_to_face', 'edge_index', 'edge_features',
                                          'edge_feature_valid', 'texture_raw', 'texture_valid',
-                                         'texture_pixel_count', 'detail_raw', 'detail_valid', 'detail_pixel_count') if key in graph}
+                                         'texture_pixel_count', 'detail_raw', 'detail_valid', 'detail_pixel_count', 'detail_pair_count') if key in graph}
     if 'node_features' in graph:
         for index, name in enumerate((*FEATURE_NAMES, 'rgb_missing')):
             if name != 'round_budget_fraction':

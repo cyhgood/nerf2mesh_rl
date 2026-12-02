@@ -94,6 +94,43 @@ class FFTTests(unittest.TestCase):
         nonmanifold = torch.cat([triangles, torch.tensor([[0, 1, 6]])])
         self.assertFalse(torch.any(detail_face_neighbors(nonmanifold)[0] == 1))
 
+    def test_paired_detail_counts_partial_neighbors_and_weights_each_center_equally(self):
+        vertices = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., -1., 0.],
+                             [1., 1., 0.], [0., 2., 0.]])
+        triangles = torch.tensor([[0, 1, 2], [1, 0, 3], [2, 4, 5]])
+        neighbors = detail_face_neighbors(triangles)
+        raster = torch.tensor([[0, 0, 1, -1, 2]])
+        alpha = torch.tensor([[1., 1., 1., 0., 1.]])
+        target = torch.tensor([[.1, .9, .7, .2, .9]])[..., None].expand(-1, -1, 3)
+        prediction = torch.tensor([[.9, .1, .1, .9, .1]])[..., None].expand(-1, -1, 3)
+        error, valid, stats, pairs = detail_observation(
+            prediction, target, alpha, alpha, raster, neighbors=neighbors, window='paired')
+        np.testing.assert_array_equal(valid, [True, True, True, False, False])
+        np.testing.assert_array_equal(pairs, [1, 2, 1, 0, 0])
+        np.testing.assert_allclose(error[:3], [1.1, .56, .02], atol=1e-6)
+        self.assertEqual(stats['valid_pairs'], 4)
+        self.assertEqual(stats['valid_centers_without_pairs'], 1)
+        self.assertEqual(stats['mesh_coverage_pair'], 4)
+        self.assertEqual(stats['target_foreground_pair'], 4)
+        self.assertEqual(stats['out_of_bounds_pairs'], 32)
+
+        graph, _, _, _ = make_graph(vertices, triangles.numpy())
+        obs = (raster.numpy().reshape(-1), None, None, None, None,
+               np.ones(5), np.ones(5, dtype=bool), error, valid, stats, pairs)
+        add_fft_features(graph, [obs, obs], .08, detail=True, detail_window='paired')
+        np.testing.assert_array_equal(graph['detail_pixel_count'], [4, 2, 0])
+        np.testing.assert_array_equal(policy_graph_state(graph)['detail_pair_count'], [6, 2, 0])
+        np.testing.assert_allclose(graph['detail_raw'], [.83, .02, np.nan], atol=1e-6)
+        self.assertEqual(graph['metadata']['candidate_info']['detail']['pair_counts']['valid_pairs'], 8)
+
+        isolated = torch.tensor([[0, 2, 0]])
+        opaque = torch.ones_like(isolated, dtype=torch.float32)
+        _, valid, stats, _ = detail_observation(prediction[:, :3], target[:, :3], opaque, opaque, isolated,
+                                                 neighbors=neighbors, window='paired')
+        self.assertFalse(valid.any())
+        self.assertEqual(stats['face_pair_on_otherwise_valid'], 4)
+        self.assertEqual(stats['valid_centers_without_pairs'], 3)
+
     def test_detail_aggregation_preserves_fft_and_marks_missing(self):
         vertices = np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])
         faces = np.array([[0, 1, 2], [0, 2, 3]])

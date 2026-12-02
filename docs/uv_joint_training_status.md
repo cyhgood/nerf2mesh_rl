@@ -334,3 +334,34 @@ This implementation uses raster face IDs and geometry adjacency without a
 depth discontinuity test. Projected folds, grazing views, or self-occlusion
 between adjacent faces can still pass. Coverage depends on the mesh, its
 projection and resolution, and the opaque foreground mask.
+
+#### Paired detail observations
+
+To train a fresh paired actor and critic, use the shared UV bootstrap command
+with `--refine_fft_detail --refine_fft_detail_window paired` and a new output
+directory. Keep the flag when resuming that trajectory. Fixed short evaluation
+reads the mode from the actor. This version uses the same three detail input
+columns, with independent graph, actor and critic versions. Existing
+same-face and adjacent-window trajectories continue with their own modes.
+
+For each center in the training raster, consider its eight neighboring pixel
+offsets, including diagonals. Discard pairs individually if an endpoint
+lies outside the image, is nonfinite, has target alpha or rendered opacity
+below 0.999, or has an invalid or unrelated raster face. A valid pair stays
+on the center face or crosses one geometry edge incident to exactly two
+triangles. The RGB error is the channel-mean Smooth L1 (beta 1) between the
+signed center-minus-neighbor differences in the target and UV rendering.
+First average over the valid neighbors of each center, then average the
+valid centers assigned to each face across training views. Each valid center
+contributes equally regardless of its neighbor count.
+
+The trajectory graph stores `detail_pixel_count` for valid centers,
+`detail_pair_count` for valid directed pairs, and `detail_valid` for observation
+status, indexed by `node_to_face`. For missing faces the raw error is NaN and
+the input missing flag is set. Each round reports candidate coverage and
+`pair_counts`, including in-bounds and out-of-bounds directed pairs, accepted
+pairs, rejected pairs by condition, and otherwise valid centers with zero
+accepted pairs. Rejection counts can overlap. A pair may contribute once
+for each direction, with different center-face assignments. At image borders,
+in-bounds pairs still contribute. Folds or self-occlusion between neighboring
+faces may pass the adjacency check because this mode uses no depth test.

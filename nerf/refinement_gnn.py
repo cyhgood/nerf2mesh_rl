@@ -18,7 +18,7 @@ def policy_graph_state(graph):
     """Copy the sampling graph into the trajectory; paths to NPZs are not required."""
     state = {key: np.asarray(graph[key]).copy() for key in GRAPH_KEYS}
     for key in ('texture_raw', 'texture_valid', 'texture_pixel_count',
-                'detail_raw', 'detail_valid', 'detail_pixel_count'):
+                'detail_raw', 'detail_valid', 'detail_pixel_count', 'detail_pair_count'):
         if key in graph:
             state[key] = np.asarray(graph[key]).copy()
     state['edge_length_scale'] = float(np.sqrt(graph['metadata']['candidate_info']['normalization_scales'][0]))

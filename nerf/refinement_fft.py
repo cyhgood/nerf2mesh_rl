@@ -32,12 +32,29 @@ ADJACENT_DETAIL_DEFINITION = DETAIL_DEFINITION.replace(
     'or differ from center', 'or belong neither to the center face nor to a face sharing a two-face geometry edge')
 
 
+FFT_PAIRED_FEATURE_VERSION = 'face_target_fft_uv_detail_paired_v3'
+FFT_PAIRED_POLICY_VERSION = 'face_gnn_fft_uv_detail_paired_categorical_v3'
+FFT_PAIRED_CRITIC_VERSION = 'fft_uv_detail_paired_face_value_gnn_budget_v3'
+PAIRED_DETAIL_DEFINITION = (
+    'training views only; float32 RGB in configured rendering color space (sRGB or linear), '
+    'at observation resolution after SSAA downsampling; signed per-channel center-minus-neighbor '
+    'RGB for each in-bounds neighbor in the 3x3 stencil, excluding the center; both pixels must be '
+    'finite with target alpha and rendered opacity at least 0.999 and valid raster face IDs; '
+    'neighbor must be on the same face or share a two-face geometry edge with the center face; '
+    'Smooth L1 beta=1 between signed differences, mean over RGB and then valid neighbors per center; '
+    'mean over valid centers per raster face across views; no gradient backpropagation')
+
+
 FFT_CHECKPOINT_FEATURES = {
     FFT_POLICY_VERSION: FFT_FEATURE_VERSION,
     FFT_DETAIL_POLICY_VERSION: FFT_DETAIL_FEATURE_VERSION,
     FFT_ADJACENT_POLICY_VERSION: FFT_ADJACENT_FEATURE_VERSION,
+    FFT_PAIRED_POLICY_VERSION: FFT_PAIRED_FEATURE_VERSION,
 }
-FFT_DETAIL_WINDOWS = {FFT_DETAIL_POLICY_VERSION: 'same_face', FFT_ADJACENT_POLICY_VERSION: 'adjacent'}
+FFT_DETAIL_WINDOWS = {
+    FFT_DETAIL_POLICY_VERSION: 'same_face', FFT_ADJACENT_POLICY_VERSION: 'adjacent',
+    FFT_PAIRED_POLICY_VERSION: 'paired',
+}
 
 
 def detail_versions(window):
@@ -46,6 +63,8 @@ def detail_versions(window):
     if window == 'adjacent':
         return (FFT_ADJACENT_FEATURE_VERSION, FFT_ADJACENT_POLICY_VERSION,
                 FFT_ADJACENT_CRITIC_VERSION, ADJACENT_DETAIL_DEFINITION)
+    if window == 'paired':
+        return FFT_PAIRED_FEATURE_VERSION, FFT_PAIRED_POLICY_VERSION, FFT_PAIRED_CRITIC_VERSION, PAIRED_DETAIL_DEFINITION
     raise ValueError('Unknown detail window mode: ' + window)
 
 
@@ -125,8 +144,54 @@ def add_fft_features(graph, observations, cutoff, detail=False, detail_window='s
     return graph
 
 
-def detail_observation(prediction, target, alpha, opacity, faces, *, neighbors=None, return_stats=False):
-    """Return errors and masks for opaque 3x3 windows centered on a face."""
+def _face_links(faces, covered, neighbors):
+    from torch.nn import functional as F
+
+    # Padding row handles invalid center IDs without indexing actual faces.
+    lookup = torch.where(covered & torch.isfinite(faces), faces, len(neighbors)).long()
+    return F.pad(neighbors, (0, 0, 0, 1), value=-1)[lookup]
+
+
+def _paired_detail(prediction, target, faces, neighbors, finite, foreground, covered):
+    from torch.nn import functional as F
+
+    valid = finite & foreground & covered
+    links = _face_links(faces, covered, neighbors)
+    totals = torch.zeros_like(faces, dtype=torch.float32)
+    pairs = torch.zeros_like(faces, dtype=torch.uint8)
+    stats = {'in_bounds_pairs': 0}
+    keys = ('nonfinite_pair', 'target_foreground_pair', 'mesh_coverage_pair',
+            'face_pair', 'face_pair_on_otherwise_valid', 'nonfinite_error_pair')
+    failures = torch.zeros(len(keys), device=faces.device, dtype=torch.int64)
+    h, w = faces.shape
+    for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+        center = (slice(max(0, -dy), min(h, h - dy)), slice(max(0, -dx), min(w, w - dx)))
+        neighbor = (slice(max(0, dy), min(h, h + dy)), slice(max(0, dx), min(w, w + dx)))
+        neighbor_faces = faces[neighbor]
+        allowed = ((faces[center] == neighbor_faces) |
+                   ((neighbor_faces[..., None] == links[center]).any(-1) & (neighbor_faces >= 0)))
+        valid_pixels = valid[center] & valid[neighbor]
+        error = F.smooth_l1_loss(prediction[center] - prediction[neighbor],
+                                 target[center] - target[neighbor], reduction='none', beta=1.).mean(-1)
+        finite_error = torch.isfinite(error)
+        accepted = valid_pixels & allowed & finite_error
+        totals[center] += torch.where(accepted, error, 0)
+        pairs[center] += accepted.to(pairs.dtype)
+        stats['in_bounds_pairs'] += error.numel()
+        rejected = [~(mask[center] & mask[neighbor]) for mask in (finite, foreground, covered)]
+        failures += torch.stack([mask.sum() for mask in (*rejected, ~allowed, valid_pixels & ~allowed, ~finite_error)])
+    observed = pairs > 0
+    error = totals / pairs.clamp_min(1)
+    stats.update(zip(keys, failures.cpu().tolist()))
+    valid_centers, no_neighbors, valid_pairs = torch.stack([
+        observed.sum(), (valid & ~observed).sum(), pairs.sum()]).cpu().tolist()
+    stats.update(image_centers=h * w, out_of_bounds_pairs=8 * h * w - stats['in_bounds_pairs'],
+                 valid_centers=valid_centers, valid_centers_without_pairs=no_neighbors, valid_pairs=valid_pairs)
+    return error.cpu().numpy().reshape(-1), observed.cpu().numpy().reshape(-1), stats, pairs.cpu().numpy().reshape(-1)
+
+
+def detail_observation(prediction, target, alpha, opacity, faces, *, neighbors=None, return_stats=False, window='same_face'):
+    """Return flat center errors and validity, with diagnostics and pair counts in paired mode."""
     from torch.nn import functional as F
 
     prediction, target = prediction.detach().float(), target.detach().float()
@@ -140,6 +205,10 @@ def detail_observation(prediction, target, alpha, opacity, faces, *, neighbors=N
     covered = (opacity >= .999) & (faces >= 0)
     if neighbors is not None:
         covered &= faces < len(neighbors)
+    if window == 'paired':
+        if neighbors is None:
+            raise ValueError('Paired detail requires geometry adjacency')
+        return _paired_detail(prediction, target, faces, neighbors, finite, foreground, covered)
     valid = finite & foreground & covered
     h, w = valid.shape
     errors = torch.zeros_like(alpha, dtype=torch.float32)
@@ -153,10 +222,7 @@ def detail_observation(prediction, target, alpha, opacity, faces, *, neighbors=N
         allowed = torch.ones_like(center, dtype=torch.bool)
         adjacent = None
         if neighbors is not None:
-            # Padding row handles negative, nonfinite and out-of-range center IDs.
-            lookup = torch.where(covered[1:-1, 1:-1] & torch.isfinite(center), center, len(neighbors)).long()
-            neighbors = F.pad(neighbors, (0, 0, 0, 1), value=-1)
-            adjacent = neighbors[lookup]
+            adjacent = _face_links(center, covered[1:-1, 1:-1], neighbors)
         for y in range(3):
             for x in range(3):
                 neighbor = faces[y:y+h-2, x:x+w-2]
@@ -189,6 +255,7 @@ def detail_observation(prediction, target, alpha, opacity, faces, *, neighbors=N
 def add_detail_features(graph, observations, window='same_face'):
     sums = np.zeros(len(graph['face_to_node']), np.float64)
     counts = np.zeros(len(sums), np.int64)
+    pairs = np.zeros(len(sums), np.int64) if window == 'paired' else None
     for obs in observations:
         faces, error, valid = np.asarray(obs[0]), np.asarray(obs[7]), np.asarray(obs[8], bool)
         if faces.shape != error.shape or faces.shape != valid.shape:
@@ -196,6 +263,11 @@ def add_detail_features(graph, observations, window='same_face'):
         valid = valid & (faces >= 0) & (faces < len(sums)) & np.isfinite(error)
         counts += np.bincount(faces[valid], minlength=len(sums))
         sums += np.bincount(faces[valid], weights=error[valid], minlength=len(sums))
+        if pairs is not None:
+            per_center = np.asarray(obs[10])
+            if per_center.shape != faces.shape:
+                raise ValueError('Detail pair count and raster shape mismatch')
+            pairs += np.bincount(faces[valid], weights=per_center[valid], minlength=len(sums)).astype(np.int64)
     ids = graph['node_to_face']
     pixels = counts[ids]
     valid = pixels > 0
@@ -208,6 +280,8 @@ def add_detail_features(graph, observations, window='same_face'):
     normalized_pixels = np.minimum(np.log1p(pixels / pixel_scale), 5.)
     graph['node_features'] = np.column_stack((graph['node_features'], normalized, normalized_pixels, ~valid)).astype(np.float32)
     graph.update(detail_raw=np.where(valid, raw, np.nan), detail_valid=valid, detail_pixel_count=pixels)
+    if pairs is not None:
+        graph['detail_pair_count'] = pairs[ids]
     metadata = graph['metadata']
     feature_version, _, _, definition = detail_versions(window)
     metadata['texture_feature_version'] = feature_version
@@ -228,3 +302,9 @@ def add_detail_features(graph, observations, window='same_face'):
         'valid_nodes': int(valid.sum()), 'valid_pixels': int(pixels.sum()),
         'normalization': 'independent positive candidate medians (fallback 1), log1p clipped at 5',
     }
+    if pairs is not None:
+        detail = metadata['candidate_info']['detail']
+        detail['valid_centers'] = int(pixels.sum())
+        detail['valid_pairs'] = int(pairs[ids].sum())
+        detail['pair_counts'] = detail.pop('window_counts')
+        detail['pair_filter_counts_overlap'] = detail.pop('window_filter_counts_overlap')
