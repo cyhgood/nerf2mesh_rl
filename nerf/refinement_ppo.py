@@ -37,6 +37,8 @@ def ppo_surrogate(logp, old_logp, advantage, clip):
 def _steps(transition):
     if transition.get('action_mode') != 'categorical' or transition.get('sampling_mode') != 'stochastic':
         raise ValueError('PPO requires recorded stochastic categorical samples, never deterministic rank actions')
+    # Replay the original distribution order, including legacy FFT trajectories
+    # whose action arrays were indexed by selection rank instead of face ID.
     ids = np.asarray(transition['visible'], dtype=np.int64)
     if ids.ndim != 1 or len(np.unique(ids)) != len(ids):
         raise ValueError('PPO candidate IDs must be a unique vector')

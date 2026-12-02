@@ -74,6 +74,9 @@ def candidates(before, transitions):
               'candidate_ids': face_ids(*(info['candidate_ids'] for info in infos), areas),
               'visible_agrees_with_candidate_ids': [
                   np.array_equal(t['visible'], info['candidate_ids']) for t, info in zip(transitions, infos)],
+              'visible_membership_agrees_with_candidate_ids': [
+                  np.array_equal(np.sort(t['visible']), np.sort(info['candidate_ids']))
+                  for t, info in zip(transitions, infos)],
               'valid_face_counts': [info['valid_faces'] for info in infos]}
     if not same_faces:
         report['interpretation'] = 'Numeric ID comparison only because the input geometry face indices differ.'

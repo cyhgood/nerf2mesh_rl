@@ -151,6 +151,8 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(len(partial['ppo_history']), 0)
             self.assertIn('ppo_critic', partial); self.assertIn('ppo_rng_state', partial)
             self.assertIn('uv_state', partial); self.assertIn('parent_face_id', partial['transitions'][0])
+            transition = partial['transitions'][0]
+            np.testing.assert_array_equal(transition['visible'], sorted(transition['candidate_info']['candidate_ids']))
             repeated = make(part_dir, os.path.join(part_dir, 'trajectory.pt'), stop=1)
             with self.assertRaisesRegex(ValueError, 'already reached'):
                 run_ppo_bootstrap(repeated, Dataset(), Dataset())
@@ -261,6 +263,20 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(a['mesh_scheduler']['last_epoch'], 4)
             self.assertEqual(b['mesh_scheduler']['last_epoch'], 4)
             self.assertTrue(all(not p.requires_grad for p in restored.model.color_net.parameters()))
+
+            # Simulate the pre-version checkpoint format and ensure the next
+            # round keeps rank order rather than reinterpreting its RNG.
+            legacy_path = os.path.join(dirs[1], 'trajectory.pt')
+            legacy = torch.load(legacy_path, map_location='cpu')
+            self.assertEqual(legacy['config'].pop('categorical_candidate_order'), 'face_id_ascending_v1')
+            torch.save(legacy, legacy_path)
+            legacy_restored = self.trainer(dirs[2], ckpt, mesh, legacy_path)
+            with mock.patch.object(refinement_multiround, 'candidates_in_face_id_order',
+                                   side_effect=AssertionError('legacy FFT must keep rank order')):
+                refinement_multiround.run_multiround(legacy_restored, Dataset(), Dataset(), [0], [1])
+            legacy_result = torch.load(os.path.join(dirs[2], 'trajectory.pt'), map_location='cpu')
+            self.assertNotIn('categorical_candidate_order', legacy_result['config'])
+            self.assertEqual(len(legacy_result['transitions']), 2)
 
 
 if __name__ == '__main__': unittest.main()

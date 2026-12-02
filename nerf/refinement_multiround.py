@@ -15,7 +15,8 @@ from scipy.ndimage import distance_transform_edt
 from nerf.refinement_experiment import _fixed_region_means, _observe, _select_views, _train_branch, _warmup_vertex_ema
 from nerf.refinement_rl import file_sha256
 from nerf.refinement_candidates import (CandidatePolicy, FEATURE_VERSION, candidate_features,
-                                        remap_vertex_ema, visibility_counts, SequentialFaceDecisions, CategoricalFaceDecisions)
+                                        remap_vertex_ema, visibility_counts, candidates_in_face_id_order,
+                                        SequentialFaceDecisions, CategoricalFaceDecisions)
 from nerf.refinement_attribution import edge_outcomes
 from nerf.refinement_gnn import SparseFacePolicy, TextureFacePolicy, RankedTextureFacePolicy, RANK_POLICY_VERSION, TEXTURE_POLICY_VERSION, policy_graph_state
 from nerf.refinement_texture import fixed_gradient_regions, texture_face_sums, TEXTURE_FEATURE_VERSION, TEXTURE_DEFINITION
@@ -555,6 +556,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         config.update(texture_feature_version=FFT_FEATURE_VERSION, policy_architecture=FFT_POLICY_VERSION,
                       texture_definition=FFT_DEFINITION, reward_version=FFT_REWARD_VERSION,
                       fft_config={'cutoff': fft_cutoff, 'source': 'training target RGB only'},
+                      categorical_candidate_order='face_id_ascending_v1',
                       reward_missing_rule='sum valid RGB and silhouette improvements independently; require at least one observation and valid cost')
     if ppo_enabled:
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
@@ -673,6 +675,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         saved = torch.load(opt.refine_multiround_resume, map_location='cpu')
         old_config = dict(saved['config'])
         requested_config = dict(config)
+        if fft_mode and 'categorical_candidate_order' not in old_config:
+            # Legacy FFT trajectories sampled in candidate rank order. Keep that
+            # order for future draws from the restored generator as well.
+            config.pop('categorical_candidate_order')
+            requested_config.pop('categorical_candidate_order')
         if ppo_enabled and 'ppo' in old_config:
             old_config['ppo'] = dict(old_config['ppo'])
             old_config['ppo'].setdefault('baseline_mode', 'critic')
@@ -1015,6 +1022,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                 current_vertices, model.triangles.cpu().numpy(), sums, observations, view_counts,
                 len(selection_views), vertex_state['ema'], vertex_state['seen'], 1.0,
                 candidate_fraction, min_area, **candidate_kw)
+        # Keep candidate_info in selection rank order for cutoff diagnostics.
+        # All sampler arrays and the recorded 'visible' vector share this order.
+        if config.get('categorical_candidate_order') == 'face_id_ascending_v1':
+            visible, features = candidates_in_face_id_order(visible, features)
         decisions = (CategoricalFaceDecisions(policy, visible, features, opt.refine_face_budget, graph_state,
                                              generator=generator, allow_stop=allow_stop)
                      if action_mode == 'categorical' else

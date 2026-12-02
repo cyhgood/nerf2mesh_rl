@@ -134,6 +134,12 @@ class RankedFaceDecisions(SequentialFaceDecisions):
         return True
 
 
+def candidates_in_face_id_order(face_ids, features):
+    """Reorder an already selected candidate set and its row-aligned features."""
+    order = np.argsort(face_ids, kind='stable')
+    return face_ids[order], features[order]
+
+
 class CategoricalFaceDecisions(SequentialFaceDecisions):
     """Sample a candidate without replacement; optional stop is an extra categorical action."""
     def __init__(self, policy, candidates, features, budget, graph, generator=None,

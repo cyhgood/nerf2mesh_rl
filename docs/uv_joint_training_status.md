@@ -172,3 +172,24 @@ the first saved difference is in the updated atlas or optimizer, the
 snapshots alone cannot distinguish the training forward pass, backward pass,
 or optimizer update. An operator-level replay would need to capture those
 intermediates from the same pre-round state and training views.
+
+### FFT PPO sampling order
+
+New FFT PPO trajectories select the same top 50% of eligible faces by area,
+then pass the selected IDs and their aligned feature rows to the categorical
+sampler in ascending face ID order. In a trajectory, `visible` is the sampler
+order for the per-candidate probabilities, actions, and budgets.
+`candidate_info.candidate_ids` retains selection rank for area cutoff diagnosis.
+PPO replay uses the original recorded `visible` order and the graph's
+face-to-node mapping.
+
+FFT PPO trajectory checkpoints without `categorical_candidate_order` retain
+their legacy area rank order on resume, including subsequent draws from the
+restored generator. Starting a new FFT PPO trajectory from a shared mesh
+bootstrap or initializing a new actor from existing weights uses ascending
+face IDs. Sobel PPO and deterministic evaluation keep their existing paths.
+
+Canonical order removes sensitivity to candidate permutations when membership
+and per-face scores are unchanged. The round-one RGB observation and UV atlas
+drift still require investigation. The audit continues to report exact
+differences in membership, sampled actions, and topology.

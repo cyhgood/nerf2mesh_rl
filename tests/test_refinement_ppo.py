@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from meshutils import subdivide_longest_edges
-from nerf.refinement_candidates import CategoricalFaceDecisions
+from nerf.refinement_candidates import CategoricalFaceDecisions, candidates_in_face_id_order
 from nerf.refinement_ppo import FaceValueGNN, prepare_ppo_batch, ppo_update, ppo_surrogate
 from nerf.refinement_gnn import policy_graph_state
 from nerf.refinement_texture import TEXTURE_FEATURE_VERSION
@@ -42,6 +42,41 @@ class PPOTest(unittest.TestCase):
                       'round_budget': 3, 'allow_stop': False, 'stop_event': None,
                       'action_mode': 'categorical', 'sampling_mode': 'stochastic', 'parent_face_id': parents}
         return actor, transition
+
+    def test_face_id_order_stabilizes_sampling_and_replay(self):
+        vertices, faces, features, graph = HybridCategoricalTest().geometry()
+        features[:, 0] = np.arange(len(faces)) + .25
+        actor = FakePolicy()
+        sampled = []
+        for order, canonical in (([3, 0, 1], True), ([1, 3, 0], True), ([3, 0, 1], False)):
+            ids, rows = np.array(order), features[order]
+            if canonical:
+                ids, rows = candidates_in_face_id_order(ids, rows)
+                np.testing.assert_array_equal(ids, [0, 1, 3])
+            else:
+                np.testing.assert_array_equal(ids, order)
+            np.testing.assert_array_equal(rows, features[ids])
+            decisions = CategoricalFaceDecisions(actor, ids, rows, 3, graph,
+                                                 generator=torch.Generator().manual_seed(7))
+            mask = np.isin(np.arange(len(faces)), ids)
+            _, _, _, event = subdivide_longest_edges(vertices, faces, mask, True, ids, 3, decisions)
+            transition = {
+                'visible': ids, 'policy_graph': graph, 'event': event, 'actions': decisions.actions,
+                'decision_mask': decisions.decided, 'decision_log_probabilities': decisions.log_probabilities,
+                'decision_order': decisions.decision_order, 'remaining_budget': decisions.remaining,
+                'round_budget': 3, 'allow_stop': False, 'stop_event': None,
+                'action_mode': 'categorical', 'sampling_mode': 'stochastic',
+            }
+            batch, _ = prepare_ppo_batch(actor, Critic(), [transition], [np.arange(1., 5.)])
+            for step in batch[0]['steps']:
+                self.assertEqual(ids[step['index']], step['face'])
+                self.assertEqual(step['old_logp'], decisions.log_probabilities[step['index']])
+                self.assertAlmostEqual(np.exp(step['old_logp']), decisions.probabilities[step['index']], places=7)
+            sampled.append(decisions)
+
+        for key in ('candidates', 'features', 'decision_order', 'actions', 'probabilities',
+                    'remaining', 'log_probabilities'):
+            np.testing.assert_array_equal(getattr(sampled[0], key), getattr(sampled[1], key))
 
     def test_ratio_one_clip_and_updates(self):
         loss, ratio = ppo_surrogate(torch.tensor([0., np.log(1.5)], dtype=torch.float32),
