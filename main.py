@@ -2,6 +2,7 @@ import torch
 import argparse
 import math
 import os
+import time
 
 from nerf.gui import NeRFGUI
 from nerf.network import NeRFNetwork
@@ -200,6 +201,10 @@ if __name__ == '__main__':
     parser.add_argument('--refine_multiround_resume', type=str, default='', help='resume a trajectory or start from a saved PPO bootstrap')
     parser.add_argument('--refine_uv_short_eval', action='store_true',
                         help='compare fixed FFT PPO and baselines with joint UV geometry and atlas optimization')
+    parser.add_argument('--refine_uv_atlas_compare', nargs=2, type=int, metavar=('SIZE_A', 'SIZE_B'),
+                        help='rebuild and evaluate two fixed square UV atlases from the same initial mesh')
+    parser.add_argument('--refine_uv_perceptual_metrics', action='store_true',
+                        help='include per-view SSIM and VGG LPIPS in the atlas resolution comparison')
     parser.add_argument('--refine_fft_short_eval', action='store_true', help='evaluate FFT policy and baselines from a saved bootstrap')
     parser.add_argument('--refine_fft_no_refine_reference', default='', help='existing FFT comparison directory; run only continuous no-refine control')
     parser.add_argument('--refine_fft_bootstrap', default='', help='matching Stage 1 PPO bootstrap checkpoint')
@@ -229,6 +234,13 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.refine_uv_atlas_compare:
+        atlas_started = time.perf_counter()
+        if min(opt.refine_uv_atlas_compare) < 2 or len(set(opt.refine_uv_atlas_compare)) != 2:
+            parser.error('Provide two distinct UV atlas sizes of at least 2')
+        opt.refine_uv_short_eval = True
+    elif opt.refine_uv_perceptual_metrics:
+        parser.error('--refine_uv_perceptual_metrics requires --refine_uv_atlas_compare')
     if opt.refine_fft_no_refine_reference and not opt.refine_fft_short_eval:
         parser.error('--refine_fft_no_refine_reference requires --refine_fft_short_eval')
     fft_eval_bootstrap = None
@@ -486,7 +498,12 @@ if __name__ == '__main__':
 
             if opt.refine_uv_short_eval:
                 from nerf.refinement_uv_evaluation import run_uv_comparison
-                run_uv_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap)
+                if opt.refine_uv_atlas_compare:
+                    from nerf.refinement_uv_atlas_comparison import run_atlas_comparison
+                    run_atlas_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap,
+                                         started_at=atlas_started)
+                else:
+                    run_uv_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap)
                 raise SystemExit(0)
 
             if opt.refine_fft_short_eval:

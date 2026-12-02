@@ -256,9 +256,11 @@ class UVPPOTest(unittest.TestCase):
                 return None, None, loss
             obj.eval_step, obj.train_step = render, train
             dataset = WideDataset()
+            import copy
+            pristine = copy.deepcopy(model.state_dict())
             _train_branch(obj, dataset, [0, 1], 7, reset_optimizer=False)
             training_indices.clear()
-            bootstrap = dict(_live_state(obj), stage=1, stage0_checkpoint=stage0,
+            bootstrap = dict(_live_state(obj), stage=1, bootstrap_steps=2, stage0_checkpoint=stage0,
                              stage0_sha256=file_sha256(stage0), initial_mesh_sha256=file_sha256(mesh))
             torch.save(bootstrap, bootstrap_path)
             config = dict(checkpoint_sha256=file_sha256(bootstrap_path), mesh=mesh, mesh_sha256=file_sha256(mesh),
@@ -317,6 +319,64 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(file_sha256(policy_path), policy_digest)
             with self.assertRaises(FileExistsError):
                 run_uv_comparison(obj, dataset, dataset, checkpoint)
+
+            from nerf import refinement_uv_atlas_comparison as atlas_comparison
+            from nerf.stage1_topology_checkpoint import restore_topology
+            uv = np.array([[0., 0.], [1., 0.], [1., 1.], [0., 1.]], dtype=np.float32)
+            faces = bootstrap['stage1_topology']['triangles'].numpy()
+
+            def reset_pristine():
+                del model.uv_appearance
+                model.uv_joint_enabled = False
+                restore_topology(model, bootstrap['stage1_topology'], pristine['vertices_offsets'], obj.device)
+                model.load_state_dict({k: v for k, v in pristine.items() if not k.startswith('uv_appearance.')})
+                obj.global_step = 0
+
+            def fake_bake(model, size, *, uv_layout):
+                coords, corners = uv_layout
+                model.uv_vertices = torch.from_numpy(coords).clone()
+                model.uv_faces = torch.from_numpy(corners).clone()
+                model.uv_appearance = UVAppearance(size, size)
+                model.uv_joint_enabled = True
+                return {'resolution': size}
+
+            reset_pristine()
+            opt.refine_uv_atlas_compare = [4, 8]
+            opt.refine_experiment_output = os.path.join(root, 'atlas-comparison')
+            with mock.patch.object(atlas_comparison, 'unwrap_initial_uv', return_value=(uv, faces, None)) as unwrap, \
+                 mock.patch.object(atlas_comparison, 'initialize_uv_joint', side_effect=fake_bake):
+                atlas_report = atlas_comparison.run_atlas_comparison(obj, dataset, dataset, checkpoint)
+                unwrap.assert_called_once()
+            first, second = (atlas_report['resolutions'][str(size)] for size in (4, 8))
+            self.assertNotEqual(first['bootstrap_sha256'], second['bootstrap_sha256'])
+            self.assertEqual(set(first['final_metrics']), {'fft_ppo', 'high_error', 'random', 'no_refine'})
+            self.assertIn('psnr', first['initial_metrics']['overall'])
+            self.assertIn('rgb_error', second['rl_improvement_over_no_refine'])
+            with open(first['report']) as file:
+                first_run = json.load(file)
+            with open(second['report']) as file:
+                second_run = json.load(file)
+            self.assertEqual(first_run['training_indices'], second_run['training_indices'])
+            self.assertEqual(first_run['policy_weights_sha256'], second_run['policy_weights_sha256'])
+            self.assertEqual(second_run['actor_bootstrap_sha256'], config['checkpoint_sha256'])
+            self.assertEqual(file_sha256(policy_path), policy_digest)
+            self.assertEqual(file_sha256(bootstrap_path), config['checkpoint_sha256'])
+
+            reset_pristine()
+            opt.refine_experiment_output = os.path.join(root, 'atlas-oom')
+            def fail_large(model, size, *, uv_layout):
+                if size == 8:
+                    raise RuntimeError('CUDA out of memory')
+                return fake_bake(model, size, uv_layout=uv_layout)
+
+            with mock.patch.object(atlas_comparison, 'unwrap_initial_uv', return_value=(uv, faces, None)), \
+                 mock.patch.object(atlas_comparison, 'initialize_uv_joint', side_effect=fail_large):
+                with self.assertRaisesRegex(RuntimeError, '8x8 atlas ran out of memory'):
+                    atlas_comparison.run_atlas_comparison(obj, dataset, dataset, checkpoint)
+            with open(os.path.join(opt.refine_experiment_output, 'uv_atlas_comparison.json')) as file:
+                partial = json.load(file)['resolutions']
+            self.assertEqual(partial['4']['status'], 'complete')
+            self.assertEqual(partial['8']['status'], 'out_of_memory')
 
     def test_detail_short_trajectory_replay_and_resume_version(self):
         from nerf.refinement_fft import FFT_ADJACENT_FEATURE_VERSION, FFT_ADJACENT_POLICY_VERSION, FFT_ADJACENT_CRITIC_VERSION

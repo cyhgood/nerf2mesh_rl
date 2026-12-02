@@ -121,7 +121,8 @@ def _refine(trainer, order, decisions, budget, vertex_state, validate_area=False
     return actual, event['considered_count'], result['optimizer_migration']
 
 
-def run_uv_comparison(trainer, train_data, val_data, checkpoint):
+def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=None):
+    started_run = time.perf_counter()
     opt, model = trainer.opt, trainer.model
     rounds, steps, budget = opt.refine_multibranch_rounds, opt.refine_experiment_steps, opt.refine_face_budget
     seeds = opt.refine_random_seeds
@@ -134,7 +135,12 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
             raise ValueError('UV evaluation requires unique training selection and validation views with ground truth')
 
     bootstrap_hash, mesh_hash, policy_hash = map(file_sha256, (opt.refine_fft_bootstrap, opt.mesh, opt.refine_multibranch_policy))
-    policy = load_trajectory_policy(opt.refine_multibranch_policy, bootstrap_hash, mesh_hash)
+    source_hash = bootstrap_hash if atlas_trial is None else atlas_trial['actor_bootstrap_sha256']
+    policy = load_trajectory_policy(opt.refine_multibranch_policy, source_hash, mesh_hash)
+    if atlas_trial is not None:
+        if (checkpoint.get('atlas_comparison') != atlas_trial or atlas_trial['policy_checkpoint_sha256'] != policy_hash or
+                atlas_trial['initial_mesh_sha256'] != mesh_hash or atlas_trial['atlas_size'] != opt.stage1_uv_atlas_size):
+            raise ValueError('Generated UV atlas bootstrap does not match the verified comparison family')
     if not isinstance(policy, RankedFFTFacePolicy):
         raise ValueError('UV evaluation requires a fixed FFT PPO actor')
     actor_hash = _state_hash(policy.state_dict())
@@ -147,6 +153,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
     report = {
         'bootstrap_sha256': bootstrap_hash, 'initial_mesh_sha256': mesh_hash,
         'stage0_sha256': checkpoint['stage0_sha256'], 'policy_checkpoint_sha256': policy_hash,
+        'actor_bootstrap_sha256': source_hash, 'atlas_comparison': atlas_trial,
         'policy_weights_sha256': actor_hash, 'fft_detail_observation': policy.fft_detail,
         'fft_detail_window': policy.detail_window if policy.fft_detail else None, 'policy_selection': 'greedy categorical FFT with checkpoint stop setting',
         'uv_state_version': checkpoint['uv_state']['version'], 'atlas_size': opt.stage1_uv_atlas_size,
@@ -163,8 +170,44 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
         'branches': {},
     }
     expected = {key: _state_hash(checkpoint[key]) for key in _LIVE_STATE_KEYS}
+    rgb_values = []
+    extra_meters = {}
+    if atlas_trial is not None and getattr(opt, 'refine_uv_perceptual_metrics', False):
+        from nerf.utils import LPIPSMeter, SSIMMeter
+        extra_meters = {'ssim': SSIMMeter(device=trainer.device), 'lpips_vgg': LPIPSMeter(device=trainer.device)}
+
+    def collect_rgb(prediction, target):
+        mse = (prediction.float() - target.float()).square().mean().item()
+        row = {'psnr': -10 * float(np.log10(mse)) if mse else None}
+        for name, meter in extra_meters.items():
+            meter.clear()
+            row[name] = float(meter.update(prediction.float(), target.float()))
+        rgb_values.append(row)
+
+    def evaluate(shapes=None, masks=None):
+        rgb_values.clear()
+        observations = _observe_silhouette(trainer, val_data, evaluation, texture=True, texture_target_mask=True,
+                                            rgb_consumer=collect_rgb if atlas_trial is not None else None)
+        if shapes is None:
+            shapes, masks = [x[4] for x in observations], [x[9].copy() for x in observations]
+        metrics = full_frame_metrics(observations, evaluation, shapes, masks)
+        if rgb_values:
+            for row, extra in zip(metrics['per_view'], rgb_values):
+                row.update(extra)
+            for name in rgb_values[0]:
+                values = [row[name] for row in rgb_values]
+                metrics['overall'][name] = float(np.mean(values)) if all(v is not None for v in values) else None
+        return metrics, shapes, masks
+
+    if atlas_trial is not None:
+        report['metrics']['psnr'] = 'mean per-view full-frame -10 log10(RGB MSE), unit range; null if any view has zero MSE'
+        if extra_meters:
+            report['metrics'].update(ssim='mean per-view torchmetrics SSIM with repository defaults',
+                                     lpips_vgg='mean per-view LPIPS VGG with inputs normalized from [0,1] to [-1,1]')
+        report['metric_color_space'] = getattr(opt, 'color_space', 'srgb')
     opt.refine = False  # Only the explicit UV topology transaction may refine.
     for method in ('fft_ppo', 'high_error', 'random', 'no_refine'):
+        branch_started = time.perf_counter()
         restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
         initial = {key: _state_hash(value) for key, value in _live_state(trainer).items()}
         if initial != expected:
@@ -180,17 +223,14 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
         initial_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
         initial_topology = _state_hash((model.triangles, model.uv_faces, model.uv_vertices))
         if method == 'fft_ppo':
-            baseline = _observe_silhouette(trainer, val_data, evaluation, texture=True, texture_target_mask=True)
-            shapes, masks = [x[4] for x in baseline], [x[9].copy() for x in baseline]
-            report['initial_metrics'] = full_frame_metrics(baseline, evaluation, shapes, masks)
-            del baseline
+            report['initial_metrics'], shapes, masks = evaluate()
         branch = {'initial_state_sha256': initial, 'initial_topology_sha256': initial_topology, 'rounds': []}
         for index, (indices, seed) in enumerate(zip(samples, step_seeds), start=1):
             actual, considered, migration, detail = 0, 0, None, None
             if method != 'no_refine':
                 order, decisions, detail = _select(trainer, train_data, selection, method, policy, vertex_state, budget, rng)
                 actual, considered, migration = _refine(trainer, order, decisions, budget, vertex_state,
-                                                          validate_area=policy.detail_window == CAPACITY_WINDOW)
+                                                          validate_area=atlas_trial is not None or policy.detail_window == CAPACITY_WINDOW)
             before_offsets = model.vertices_offsets.detach().clone()
             current_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
             scheduler_epoch = scheduler.last_epoch
@@ -206,7 +246,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
                     scheduler.last_epoch != scheduler_epoch + steps or
                     trainer.global_step != checkpoint['global_step'] + index * steps):
                 raise RuntimeError('UV training did not preserve optimizer and scheduler continuity')
-            observations = _observe_silhouette(trainer, val_data, evaluation, texture=True, texture_target_mask=True)
+            metrics, _, _ = evaluate(shapes, masks)
             topology_hash = _state_hash((model.triangles, model.uv_faces, model.uv_vertices))
             if method == 'no_refine' and topology_hash != initial_topology:
                 raise RuntimeError('No-refine branch changed topology')
@@ -220,17 +260,19 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
                 'vertex_offset_update': _parameter_change(before_offsets, model.vertices_offsets),
                 'atlas_update': {name: _parameter_change(current_atlas[name], value)
                                  for name, value in model.uv_appearance.named_parameters()},
-                'metrics': full_frame_metrics(observations, evaluation, shapes, masks),
+                'metrics': metrics,
             })
         branch['final'] = branch['rounds'][-1]
         branch['total_added_faces'] = sum(row['actual_added_faces'] for row in branch['rounds'])
         branch['total_training_seconds'] = sum(row['training_seconds'] for row in branch['rounds'])
         branch['atlas_update_from_bootstrap'] = {name: _parameter_change(initial_atlas[name], value)
                                                 for name, value in model.uv_appearance.named_parameters()}
+        branch['elapsed_seconds'] = time.perf_counter() - branch_started
         report['branches'][method] = branch
         trainer.log('[INFO] Joint UV evaluation branch {} completed'.format(method))
     report['policy_unchanged'] = _state_hash(policy.state_dict()) == actor_hash
     if not report['policy_unchanged']:
         raise RuntimeError('Fixed FFT actor changed during evaluation')
+    report['elapsed_seconds'] = time.perf_counter() - started_run
     _save_json(os.path.join(output, 'uv_short_evaluation.json'), report)
     return report

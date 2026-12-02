@@ -423,3 +423,50 @@ batch and retains per-graph critic targets. Each update runs the configured
 `--refine_ppo_epochs`. Validation observations are recorded separately from
 policy observations and rewards. Multi-episode checkpoint format is distinct
 from the single-trajectory format used for fixed-policy short evaluation.
+
+#### Fixed atlas resolution comparison
+
+Start from a completed, compatible UV FFT PPO `trajectory.pt` and its
+**original** UV bootstrap. The original bootstrap establishes actor
+provenance and supplies the warmup step count. The comparison regenerates
+both bootstraps from the original Stage 0 checkpoint and initial mesh,
+using one xatlas layout, separate floating-point bakes, and the same seeded
+warmup sequence and training settings.
+
+```bash
+conda activate nerf2mesh39
+base=/home/cyh/projects/nerf2mesh
+source_dir=/home/cyh/projects/lego_uv_ppo_smoke_results
+root=$(mktemp -d /home/cyh/projects/lego_uv_atlas_compare.XXXXXX)
+python main.py "$base/data/nerf_synthetic/lego" \
+  --refine_uv_atlas_compare 512 1024 \
+  --refine_fft_bootstrap "$source_dir/bootstrap_stage1.pt" \
+  --refine_multibranch_policy "$source_dir/trajectory.pt" \
+  --workspace "$root/workspace" --refine_experiment_output "$root/results" \
+  --refine_multibranch_rounds 3 --refine_experiment_steps 100 \
+  --refine_face_budget 750 --refine_random_seeds 0
+```
+
+For held-out SSIM and VGG LPIPS, add `--refine_uv_perceptual_metrics`. These
+use the repository's torchmetrics SSIM and LPIPS implementations and existing
+model weights. PSNR is included by default in this comparison. The evaluation
+records per-view and aggregated measures on the fixed validation views,
+with white-composited RGB in the configured color space. The silhouette
+metric measures alpha error and provides no internal geometric accuracy
+measurement without depth ground truth.
+
+The same frozen actor is loaded using its original bootstrap and mesh hashes.
+The generated bootstrap hashes separately identify the starts used by the
+four branches at each resolution. The regular short evaluator retains its
+exact originating-bootstrap check. UV capacity features use the actual
+atlas size. Doubling both dimensions quadruples estimated texel capacity
+for the same UV area, and can change the actor's scores with fixed weights.
+The UV split transaction checks parent/child area conservation. The layout
+uses inherited parent UV regions throughout.
+
+Read `results/uv_atlas_comparison.json` for each resolution's post-warmup
+initial metrics, final metrics by branch, and RL improvements over no-refine
+(positive means improvement). The per-resolution reports include actual
+face additions, independent branch state hashes, identical training schedules,
+and training and end-to-end times. An out-of-memory error records the exact
+resolution and failing phase and retains previously completed results.

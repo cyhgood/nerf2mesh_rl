@@ -374,7 +374,7 @@ def freeze_color_networks(model):
 
 
 @torch.no_grad()
-def initialize_uv_joint(model, resolution):
+def initialize_uv_joint(model, resolution, *, uv_layout=None):
     """One-time xatlas unwrap and diffuse bake from the already loaded NeRF."""
     import nvdiffrast.torch as dr
     from scipy.ndimage import distance_transform_edt
@@ -383,7 +383,10 @@ def initialize_uv_joint(model, resolution):
     if len(model.v_cumsum) != 2 or len(model.f_cumsum) != 2:
         raise ValueError('UV joint initialization supports one mesh cascade')
     vertices = (model.vertices + model.vertices_offsets.detach()).detach()
-    uv, uv_faces, _ = unwrap_initial_uv(vertices.cpu().numpy(), model.triangles.cpu().numpy())
+    if uv_layout is None:
+        uv, uv_faces, _ = unwrap_initial_uv(vertices.cpu().numpy(), model.triangles.cpu().numpy())
+    else:
+        uv, uv_faces = uv_layout
     device = vertices.device
     vt = torch.as_tensor(uv, dtype=torch.float32, device=device)
     ft = torch.as_tensor(uv_faces, dtype=torch.int32, device=device)

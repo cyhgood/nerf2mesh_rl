@@ -341,7 +341,7 @@ def action_counts(transition):
             'already_split_count': statuses.count('already_split')}
 
 
-def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture=False, texture_target_mask=False, fft_cutoff=None, fft_detail=False, detail_window='same_face'):
+def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture=False, texture_target_mask=False, fft_cutoff=None, fft_detail=False, detail_window='same_face', rgb_consumer=None):
     if fft_cutoff is not None and (not training_dataset or texture):
         raise ValueError('FFT policy observations require training data and cannot include Sobel observations')
     if fft_detail and (fft_cutoff is None or not getattr(trainer.model, 'uv_joint_enabled', False)):
@@ -381,6 +381,8 @@ def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture
                     opacity.numel() != h * w or face_ids.numel() != h * w or target_alpha.size != h * w):
                 raise ValueError('Stage 1 observation dimensions do not match view {}: RGB {}, target {}, alpha {}, face IDs {}, expected {}x{}'.format(
                     view, tuple(prediction.shape), tuple(target.shape), tuple(opacity.shape), tuple(face_ids.shape), h, w))
+            if rgb_consumer is not None:
+                rgb_consumer(prediction, target)
             rgb = trainer.criterion(prediction, target).mean(-1).cpu().numpy().reshape(-1).copy()
             alpha = opacity.detach().cpu().numpy().reshape(-1).copy()
             faces = face_ids.detach().long().cpu().numpy().reshape(-1).copy()
@@ -628,6 +630,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
                         'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff', 'refine_fft_detail',
+                        'refine_uv_atlas_compare', 'refine_uv_perceptual_metrics',
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
