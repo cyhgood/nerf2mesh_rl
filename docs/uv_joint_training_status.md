@@ -243,3 +243,60 @@ the source configuration. This entry supports one bounded cascade, RGBA
 ground truth, Adam, and UV-compatible FFT PPO checkpoints. It produces metrics
 only and does not export meshes or save or resume branch checkpoints. Supply
 new workspace and output paths and omit `-O` so bootstrap settings are used.
+
+### Per-face UV detail recovery observation
+
+Enable `--refine_fft_detail` in joint UV categorical FFT PPO training.
+Keep the same Stage 0, mesh, atlas resolution, precision and optimizer/scheduler
+settings as the source bootstrap. For example, for a 100-step 512² UV
+bootstrap with the default model and optimizer settings:
+
+```bash
+conda activate nerf2mesh39
+base=/home/cyh/projects/nerf2mesh
+source_dir=/home/cyh/projects/lego_uv_ppo_smoke_results
+root=$(mktemp -d /home/cyh/projects/lego_uv_detail.XXXXXX)
+python main.py "$base/data/nerf_synthetic/lego" \
+  --stage 1 --stage1_uv_joint --stage1_uv_atlas_size 512 \
+  --ckpt scratch --scale 0.8 --bound 1 \
+  --stage0_checkpoint "$base/trial_syn_lego/checkpoints/ngp_stage0.pth" \
+  --mesh "$base/trial_syn_lego/mesh_stage0/mesh_0.ply" \
+  --refine --refine_mode local --refine_rl --refine_multiround \
+  --refine_policy gnn --refine_action_mode categorical --refine_update_method ppo \
+  --refine_texture_observation fft --refine_fft_detail \
+  --refine_ppo_bootstrap_steps 100 --refine_experiment_steps 10 \
+  --refine_face_budget 64 --refine_multiround_rounds 3 --refine_multiround_horizon 3 \
+  --refine_selection_views 0 1 --refine_evaluation_views 0 1 \
+  --refine_multiround_resume "$source_dir/bootstrap_stage1.pt" \
+  --workspace "$root/workspace" --refine_experiment_output "$root/trajectory"
+```
+
+Use the same flag when resuming this new trajectory. The joint UV short
+evaluation command above instead selects the feature version from the actor
+checkpoint. Point it at the new trajectory and the same originating bootstrap.
+Previous FFT-only trajectories can resume and run fixed evaluation in their
+original mode. Mesh bootstrap reuse restores geometry/UV and mesh optimizer
+state and starts a new actor and critic. Actor/critic parameter initialization
+from a trajectory requires a matching observation version. Cross-version
+policy and optimizer migration is unsupported.
+
+Selection keeps the existing target-only FFT columns and area top-50% rule.
+The new columns use the current UV rendering and target RGB on training views
+in the configured RGB color space, at the observation resolution after any
+supersampling downsample. Per channel, apply the same signed high-pass kernel
+to both images (3×3, center weight 8/9 and neighbor weights −1/9). Apply
+Smooth L1 with beta 1 between the signed responses, average over channels,
+and pool valid pixels by raster face ID across views. Border pixels have
+no complete stencil. Discard any window containing background, nonfinite RGB
+or alpha, target alpha or rendered opacity below 0.999, or a different raster
+face ID from the center. This conservative mask can leave small or thin faces
+unobserved.
+
+The graph stores the raw mean (NaN when missing), valid pixel count and
+validity flag. The appended inputs are the per-face mean and count, each
+scaled by its own positive median among observed candidates (fallback 1),
+then transformed with log1p and clipped at 5, plus a missing flag. The new graph
+has 16 columns and the actor and critic encode 15 after removing the existing
+budget column. Sampling and PPO replay use the same saved graph-to-face
+mapping. The added observation is detached from mesh and atlas optimization
+and is excluded from reward and loss.

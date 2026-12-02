@@ -38,8 +38,8 @@ def _validate_short_initialization(opt):
         from nerf.refinement_gnn import RankedFFTFacePolicy
         if (getattr(opt, 'refine_texture_observation', 'sobel') == 'fft') != isinstance(actor, RankedFFTFacePolicy):
             raise ValueError('FFT and Sobel actor versions cannot be mixed')
-        if isinstance(actor, RankedFFTFacePolicy) and actor.fft_cutoff != getattr(opt, 'refine_fft_cutoff', .08):
-            raise ValueError('FFT actor initialization cutoff mismatch')
+        if isinstance(actor, RankedFFTFacePolicy) and (actor.fft_detail or actor.fft_cutoff != getattr(opt, 'refine_fft_cutoff', .08)):
+            raise ValueError('FFT actor initialization observation version or cutoff mismatch')
         if not isinstance(actor, RankedTextureFacePolicy):
             raise ValueError('Short PPO requires a categorical texture GNN actor')
         expected = {'mode': getattr(opt, 'refine_candidate_mode', 'area'),

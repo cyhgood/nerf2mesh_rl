@@ -267,9 +267,14 @@ def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5
     return logs
 
 class FFTFaceValueGNN(FaceValueGNN):
+    def __init__(self, detail=False):
+        super().__init__()
+        self.fft_detail = detail
+        if detail:
+            self.node_encoder = nn.Linear(15, 32)
+
     def encode(self, graph):
-        from nerf.refinement_fft import FFT_FEATURE_VERSION
-        from nerf.refinement_gnn import SparseFacePolicy
-        if graph.get('texture_feature_version') != FFT_FEATURE_VERSION or graph['node_features'].shape[1] != 13:
-            raise ValueError('FFT critic requires FFT graph feature version')
+        from nerf.refinement_gnn import SparseFacePolicy, validate_fft_graph
+
+        validate_fft_graph(graph, self.fft_detail)
         return SparseFacePolicy.encode(self, graph)

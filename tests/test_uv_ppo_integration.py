@@ -221,7 +221,7 @@ class UVPPOTest(unittest.TestCase):
     def test_short_uv_evaluation_restores_and_continues_each_branch(self):
         from nerf.refinement_experiment import _train_branch
         from nerf.refinement_fft_evaluation import prepare_options
-        from nerf.refinement_fft import FFT_FEATURE_VERSION, FFT_POLICY_VERSION, FFT_REWARD_VERSION
+        from nerf.refinement_fft import FFT_DETAIL_FEATURE_VERSION, FFT_DETAIL_POLICY_VERSION, FFT_REWARD_VERSION
         from nerf.refinement_gnn import RankedFFTFacePolicy
         from nerf.refinement_candidates import FEATURE_VERSION
         from nerf.refinement_rl import file_sha256
@@ -262,13 +262,13 @@ class UVPPOTest(unittest.TestCase):
                              stage0_sha256=file_sha256(stage0), initial_mesh_sha256=file_sha256(mesh))
             torch.save(bootstrap, bootstrap_path)
             config = dict(checkpoint_sha256=file_sha256(bootstrap_path), mesh=mesh, mesh_sha256=file_sha256(mesh),
-                          policy_architecture=FFT_POLICY_VERSION, policy_type='gnn', feature_version=FEATURE_VERSION,
-                          texture_feature_version=FFT_FEATURE_VERSION, reward_version=FFT_REWARD_VERSION,
+                          policy_architecture=FFT_DETAIL_POLICY_VERSION, policy_type='gnn', feature_version=FEATURE_VERSION,
+                          texture_feature_version=FFT_DETAIL_FEATURE_VERSION, reward_version=FFT_REWARD_VERSION,
                           action_mode='categorical', fft_config={'cutoff': .08}, ppo={'epochs': 1},
                           policy_objective='categorical_ppo_face_lineage_v1',
                           uv_joint={'version': bootstrap['uv_state']['version'], 'atlas_size': 4},
                           selection_views=[0], evaluation_views=[1], weights=[1., 1., 0., 0.], seed=42)
-            trajectory = dict(config=config, completed=True, policy=RankedFFTFacePolicy().state_dict(),
+            trajectory = dict(config=config, completed=True, policy=RankedFFTFacePolicy(detail=True).state_dict(),
                               uv_state=bootstrap['uv_state'], model=bootstrap['model'],
                               vertices=bootstrap['stage1_topology']['vertices'],
                               triangles=bootstrap['stage1_topology']['triangles'])
@@ -290,6 +290,7 @@ class UVPPOTest(unittest.TestCase):
             checkpoint = prepare_options(opt)
             report = run_uv_comparison(obj, dataset, dataset, checkpoint)
             self.assertTrue(report['policy_unchanged'])
+            self.assertTrue(report['fft_detail_observation'])
             schedule = sum(report['training_indices'], [])
             self.assertEqual(training_indices, schedule * 4)
             branches = report['branches']
@@ -314,6 +315,68 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(file_sha256(policy_path), policy_digest)
             with self.assertRaises(FileExistsError):
                 run_uv_comparison(obj, dataset, dataset, checkpoint)
+
+    def test_detail_short_trajectory_replay_and_resume_version(self):
+        from nerf.refinement_fft import FFT_DETAIL_FEATURE_VERSION, FFT_DETAIL_POLICY_VERSION, FFT_DETAIL_CRITIC_VERSION
+
+        from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
+        from nerf.refinement_uv_evaluation import _live_state
+        from nerf.refinement_rl import file_sha256
+
+        class DetailDataset(Dataset):
+            def collate(self, index):
+                return {'index': index[0], 'images': torch.ones(1, 64, 4), 'H': 8, 'W': 8}
+
+        with tempfile.TemporaryDirectory() as root:
+            ckpt, mesh, stage0 = (Path(root) / name for name in ('bootstrap.pt', 'mesh', 'stage0'))
+            for path in (mesh, stage0):
+                path.write_text(path.name)
+            output, continuation = Path(root) / 'initial', Path(root) / 'continuation'
+            output.mkdir()
+            continuation.mkdir()
+            def make(directory, resume='', enable=True, rounds=1):
+                obj = self.trainer(str(directory), 'scratch', str(mesh), str(resume), rounds)
+                opt = obj.opt
+                opt.refine_fft_detail = enable
+                opt.refine_ppo_baseline = 'critic'
+                opt.stage, opt.bound, opt.ind_dim, opt.gui = 1, 1, 0, False
+                opt.refine_mode, opt.refine_multiround = 'local', True
+                opt.refine_ppo_bootstrap_steps, opt.stage0_checkpoint = 1, str(stage0)
+                opt.refine_selection_views, opt.refine_evaluation_views = [0], [1]
+                def evaluate(data):
+                    model = obj.model
+                    model.triangles_errors_id = (torch.arange(8).expand(8, 8) >= 4).long()
+                    model.refinement_alpha = torch.ones(8, 8)
+                    value = model.uv_appearance.base_logits.sigmoid().mean()
+                    pred = value.expand(8, 8, 3)
+                    target = torch.ones_like(pred)
+                    target[3, 2] = .25
+                    return pred, None, target, None
+                obj.eval_step = evaluate
+                return obj
+
+            data = DetailDataset()
+            bootstrap = _live_state(make(output))
+            torch.save(dict(bootstrap, stage=1, bootstrap_steps=1, stage0_sha256=file_sha256(stage0),
+                            initial_mesh_sha256=file_sha256(mesh)), ckpt)
+            run_ppo_bootstrap(make(output, ckpt), data, data)
+            path = output / 'trajectory.pt'
+            first = torch.load(path, map_location='cpu')
+            graph = first['transitions'][0]['policy_graph']
+            self.assertEqual(first['config']['policy_architecture'], FFT_DETAIL_POLICY_VERSION)
+            self.assertEqual(first['config']['ppo']['critic_architecture'], FFT_DETAIL_CRITIC_VERSION)
+            self.assertEqual(graph['texture_feature_version'], FFT_DETAIL_FEATURE_VERSION)
+            self.assertEqual(graph['node_features'].shape[1], 16)
+            self.assertTrue((graph['detail_raw'] > 0).any())
+            self.assertTrue(graph['texture_valid'].any())
+            with self.assertRaisesRegex(ValueError, 'policy_architecture'):
+                run_ppo_bootstrap(make(continuation, path, enable=False), data, data)
+            run_ppo_bootstrap(make(continuation, path), data, data)
+            final = torch.load(continuation / 'trajectory.pt', map_location='cpu')
+            self.assertTrue(final['completed'])
+            self.assertTrue(final['ppo_history'][0]['epochs'])
+            self.assertEqual(final['global_step'], 4)
+            self.assertEqual(len(final['transitions']), 2)
 
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:

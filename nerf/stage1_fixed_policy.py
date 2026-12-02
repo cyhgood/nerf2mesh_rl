@@ -29,6 +29,8 @@ class FixedStage1Policy:
             raise ValueError('Full Stage 1 policy mode requires a categorical texture GNN trajectory')
         from nerf.refinement_gnn import RankedFFTFacePolicy
         self.fft_mode = isinstance(self.policy, RankedFFTFacePolicy)
+        if self.fft_mode and self.policy.fft_detail:
+            raise ValueError('UV detail actors require joint UV training or --refine_uv_short_eval')
         options = getattr(model, 'opt', None)
         if self.fft_mode and (getattr(options, 'lambda_image_grad', 0.) != 0 or
                               getattr(options, 'lambda_texture_weighted_grad', 0.) != 0):

@@ -6,7 +6,8 @@ import numpy as np
 import torch
 
 from nerf.refinement_rl import file_sha256
-from nerf.refinement_fft import FFT_FEATURE_VERSION, FFT_POLICY_VERSION, FFT_REWARD_VERSION
+from nerf.refinement_fft import (FFT_FEATURE_VERSION, FFT_POLICY_VERSION, FFT_REWARD_VERSION,
+                                 FFT_DETAIL_FEATURE_VERSION, FFT_DETAIL_POLICY_VERSION)
 from nerf.stage1_topology_checkpoint import restore_topology
 
 # Model/optimizer/loss settings must be reconstructed before Trainer is created.
@@ -26,9 +27,13 @@ def prepare_options(opt):
     checkpoint = torch.load(opt.refine_fft_bootstrap, map_location='cpu')
     trajectory = torch.load(opt.refine_multibranch_policy, map_location='cpu')
     config = trajectory.get('config', {})
-    if (config.get('policy_architecture') != FFT_POLICY_VERSION or
-            config.get('texture_feature_version') != FFT_FEATURE_VERSION or
-            config.get('reward_version') != FFT_REWARD_VERSION or config.get('action_mode') != 'categorical'):
+    uv_mode = getattr(opt, 'refine_uv_short_eval', False)
+    versions = (config.get('policy_architecture'), config.get('texture_feature_version'))
+    supported = {(FFT_POLICY_VERSION, FFT_FEATURE_VERSION)}
+    if uv_mode:
+        supported.add((FFT_DETAIL_POLICY_VERSION, FFT_DETAIL_FEATURE_VERSION))
+    if (versions not in supported or config.get('reward_version') != FFT_REWARD_VERSION or
+            config.get('action_mode') != 'categorical'):
         raise ValueError('FFT trajectory architecture, observation or reward version mismatch')
     if file_sha256(opt.refine_fft_bootstrap) != config.get('checkpoint_sha256'):
         raise ValueError('Bootstrap hash does not match FFT policy training origin')
@@ -40,7 +45,6 @@ def prepare_options(opt):
     if checkpoint.get('stage') != 1 or any(k not in checkpoint for k in
             ('stage1_topology', 'model', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'global_step')):
         raise ValueError('Bootstrap lacks consistent model, topology, optimizer, scheduler or scaler')
-    uv_mode = getattr(opt, 'refine_uv_short_eval', False)
     if uv_mode:
         from nerf.uv_refinement import UV_STATE_VERSION, _mesh_fingerprint, validate_uv_checkpoint
         uv_config = config.get('uv_joint', {})

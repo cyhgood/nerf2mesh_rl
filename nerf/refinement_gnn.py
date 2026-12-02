@@ -17,7 +17,8 @@ GRAPH_KEYS = ('node_features', 'edge_index', 'edge_features', 'edge_feature_vali
 def policy_graph_state(graph):
     """Copy the sampling graph into the trajectory; paths to NPZs are not required."""
     state = {key: np.asarray(graph[key]).copy() for key in GRAPH_KEYS}
-    for key in ('texture_raw', 'texture_valid', 'texture_pixel_count'):
+    for key in ('texture_raw', 'texture_valid', 'texture_pixel_count',
+                'detail_raw', 'detail_valid', 'detail_pixel_count'):
         if key in graph:
             state[key] = np.asarray(graph[key]).copy()
     state['edge_length_scale'] = float(np.sqrt(graph['metadata']['candidate_info']['normalization_scales'][0]))
@@ -94,8 +95,20 @@ class RankedTextureFacePolicy(TextureFacePolicy):
 
 class RankedFFTFacePolicy(RankedTextureFacePolicy):
     """Same sparse actor architecture with explicitly incompatible FFT semantics."""
+    def __init__(self, detail=False):
+        super().__init__()
+        self.fft_detail = detail
+        if detail:
+            self.node_encoder = nn.Linear(15, 32)
+
     def encode(self, graph):
-        from nerf.refinement_fft import FFT_FEATURE_VERSION
-        if graph.get('texture_feature_version') != FFT_FEATURE_VERSION or graph['node_features'].shape[1] != 13:
-            raise ValueError('FFT GNN requires FFT graph feature version; Sobel checkpoints are incompatible')
+        validate_fft_graph(graph, self.fft_detail)
         return SparseFacePolicy.encode(self, graph)
+
+
+def validate_fft_graph(graph, detail):
+    from nerf.refinement_fft import FFT_DETAIL_FEATURE_VERSION, FFT_FEATURE_VERSION
+
+    version, width = (FFT_DETAIL_FEATURE_VERSION, 16) if detail else (FFT_FEATURE_VERSION, 13)
+    if graph.get('texture_feature_version') != version or graph['node_features'].shape[1] != width:
+        raise ValueError('FFT GNN requires matching graph feature version and width: ' + version)

@@ -69,7 +69,8 @@ def _parameter_change(before, after):
 def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
     model = trainer.model
     observations = _observe_silhouette(trainer, dataset, views, training_dataset=True,
-                                       fft_cutoff=policy.fft_cutoff if method == 'fft_ppo' else None)
+                                       fft_cutoff=policy.fft_cutoff if method == 'fft_ppo' else None,
+                                       fft_detail=method == 'fft_ppo' and policy.fft_detail)
     sums, pixels, counts = visibility_counts(observations, len(model.triangles))
     vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
     triangles = model.triangles.cpu().numpy()
@@ -78,7 +79,7 @@ def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
         graph, ids, features, _ = build_face_graph(
             vertices, triangles, sums, pixels, counts, len(views), vertex_state['ema'], vertex_state['seen'],
             budget, budget, settings['fraction'], settings['min_area'], settings['self_loops'])
-        add_fft_features(graph, observations, policy.fft_cutoff)
+        add_fft_features(graph, observations, policy.fft_cutoff, detail=policy.fft_detail)
         decisions = CategoricalFaceDecisions(policy, ids, features, budget, policy_graph_state(graph),
                                              deterministic=True, allow_stop=policy.allow_stop)
         return ids, decisions
@@ -141,7 +142,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
     report = {
         'bootstrap_sha256': bootstrap_hash, 'initial_mesh_sha256': mesh_hash,
         'stage0_sha256': checkpoint['stage0_sha256'], 'policy_checkpoint_sha256': policy_hash,
-        'policy_weights_sha256': actor_hash, 'policy_selection': 'greedy categorical FFT with checkpoint stop setting',
+        'policy_weights_sha256': actor_hash, 'fft_detail_observation': policy.fft_detail, 'policy_selection': 'greedy categorical FFT with checkpoint stop setting',
         'uv_state_version': checkpoint['uv_state']['version'], 'atlas_size': opt.stage1_uv_atlas_size,
         'appearance': 'float UV base logits and directional coefficients',
         'selection_views': list(selection), 'selection_split': 'train',

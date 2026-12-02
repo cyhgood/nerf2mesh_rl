@@ -144,6 +144,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_random_seeds', type=int, nargs='+', default=[0], help='random selection seeds for repeated comparisons')
     parser.add_argument('--refine_rl', action='store_true', help='run the Stage 1 policy-gradient refinement experiment')
     parser.add_argument('--refine_texture_observation', choices=['sobel', 'fft'], default='sobel')
+    parser.add_argument('--refine_fft_detail', action='store_true',
+                        help='add signed local UV detail recovery error to joint UV FFT PPO observations')
     parser.add_argument('--refine_fft_cutoff', type=float, default=.08)
     parser.add_argument('--refine_policy', choices=['mlp', 'gnn'], default='mlp', help='multi-round shared policy architecture')
     parser.add_argument('--refine_rl_rounds', type=int, default=1, help='policy sampling and update rounds')
@@ -283,6 +285,8 @@ if __name__ == '__main__':
                                opt.refine_ppo_bootstrap_steps < 1 or opt.stage1_short_compare or opt.ckpt != 'scratch' or
                                opt.stage1_uv_atlas_size < 2 or opt.refine_gradient_ema_warmup_steps != 0):
         parser.error('UV joint mode requires bounded single-cascade Stage 1 PPO bootstrap, local refinement, --ckpt scratch, no extra EMA warmup, atlas size >= 2')
+    if opt.refine_fft_detail and (not opt.stage1_uv_joint or opt.refine_texture_observation != 'fft' or opt.refine_uv_short_eval):
+        parser.error('--refine_fft_detail requires joint UV FFT PPO training; short evaluation reads the observation version from the actor')
     if opt.refine_texture_observation == 'fft':
         if (opt.refine_update_method != 'ppo' or opt.refine_policy != 'gnn' or opt.refine_action_mode != 'categorical'
                 or opt.refine_candidate_mode != 'area' or opt.refine_candidate_fraction != .5

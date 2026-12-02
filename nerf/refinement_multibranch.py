@@ -40,22 +40,31 @@ def load_trajectory_policy(path, checkpoint_hash, mesh_hash):
     if kind not in ('mlp', 'gnn'):
         raise ValueError('Unknown policy architecture in trajectory: {}'.format(kind))
     if kind == 'gnn':
-        from nerf.refinement_fft import FFT_POLICY_VERSION, FFT_FEATURE_VERSION
+        from nerf.refinement_fft import (FFT_POLICY_VERSION, FFT_FEATURE_VERSION,
+                                         FFT_DETAIL_POLICY_VERSION, FFT_DETAIL_FEATURE_VERSION)
         from nerf.refinement_gnn import RankedFFTFacePolicy
         architecture = config.get('policy_architecture')
-        if architecture not in (POLICY_VERSION, TEXTURE_POLICY_VERSION, RANK_POLICY_VERSION, FFT_POLICY_VERSION) or config.get('feature_version') != FEATURE_VERSION:
+        fft_versions = {FFT_POLICY_VERSION: FFT_FEATURE_VERSION, FFT_DETAIL_POLICY_VERSION: FFT_DETAIL_FEATURE_VERSION}
+        if architecture not in (POLICY_VERSION, TEXTURE_POLICY_VERSION, RANK_POLICY_VERSION, *fft_versions) or config.get('feature_version') != FEATURE_VERSION:
             raise ValueError('GNN checkpoint architecture or feature version mismatch')
         if architecture in (TEXTURE_POLICY_VERSION, RANK_POLICY_VERSION) and config.get('texture_feature_version') != TEXTURE_FEATURE_VERSION:
             raise ValueError('Texture GNN feature version mismatch; retrain a compatible policy')
-        if architecture == FFT_POLICY_VERSION and config.get('texture_feature_version') != FFT_FEATURE_VERSION:
+        if architecture in fft_versions and config.get('texture_feature_version') != fft_versions[architecture]:
             raise ValueError('FFT policy checkpoint feature version mismatch')
-        if architecture in (RANK_POLICY_VERSION, FFT_POLICY_VERSION) and config.get('action_mode') != 'categorical':
+        if architecture in (RANK_POLICY_VERSION, *fft_versions) and config.get('action_mode') != 'categorical':
             raise ValueError('Categorical GNN checkpoint action version mismatch')
-        if architecture not in (RANK_POLICY_VERSION, FFT_POLICY_VERSION) and config.get('action_mode', 'bernoulli') != 'bernoulli':
+        if architecture not in (RANK_POLICY_VERSION, *fft_versions) and config.get('action_mode', 'bernoulli') != 'bernoulli':
             raise ValueError('GNN checkpoint action distribution mismatch')
-        policy = RankedFFTFacePolicy() if architecture == FFT_POLICY_VERSION else RankedTextureFacePolicy() if architecture == RANK_POLICY_VERSION else TextureFacePolicy() if architecture == TEXTURE_POLICY_VERSION else SparseFacePolicy()
+        if architecture in fft_versions:
+            policy = RankedFFTFacePolicy(detail=architecture == FFT_DETAIL_POLICY_VERSION)
+        elif architecture == RANK_POLICY_VERSION:
+            policy = RankedTextureFacePolicy()
+        elif architecture == TEXTURE_POLICY_VERSION:
+            policy = TextureFacePolicy()
+        else:
+            policy = SparseFacePolicy()
         policy.allow_stop = config.get('allow_stop', False)
-        if architecture == FFT_POLICY_VERSION:
+        if architecture in fft_versions:
             policy.fft_cutoff = config['fft_config']['cutoff']
     else:
         if config.get('policy_architecture', 'candidate_mlp_v1') != 'candidate_mlp_v1':
@@ -217,7 +226,8 @@ def run_multibranch(trainer, train_data, val_data, selection_views, evaluation_v
     comparison_policy = load_trajectory_policy(comparison_path, checkpoint_hash, mesh_hash) if comparison_path else None
     from nerf.refinement_gnn import RankedFFTFacePolicy
     if fft_evaluation:
-        if not isinstance(policy, RankedFFTFacePolicy) or comparison_policy is not None or policy_mode != 'rank':
+        if (not isinstance(policy, RankedFFTFacePolicy) or policy.fft_detail or
+                comparison_policy is not None or policy_mode != 'rank'):
             raise ValueError('FFT evaluation requires a single FFT categorical policy and rank mode')
     elif isinstance(policy, RankedFFTFacePolicy) or isinstance(comparison_policy, RankedFFTFacePolicy):
         raise ValueError('FFT policy requires the training-view FFT evaluation entry')

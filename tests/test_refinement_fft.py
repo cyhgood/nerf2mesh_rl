@@ -1,7 +1,8 @@
 import unittest
 import numpy as np
 import torch
-from nerf.refinement_fft import target_fft, add_fft_features, FFT_FEATURE_VERSION
+from nerf.refinement_fft import (target_fft, add_fft_features, detail_observation,
+                                 FFT_FEATURE_VERSION, FFT_DETAIL_FEATURE_VERSION)
 from nerf.refinement_gnn import RankedFFTFacePolicy, RankedTextureFacePolicy, policy_graph_state
 from test_refinement_graph import graph as make_graph
 
@@ -25,6 +26,53 @@ class FFTTests(unittest.TestCase):
         np.testing.assert_array_equal(m1, m2)
         np.testing.assert_allclose(v1, v2)
         self.assertEqual(int(target_fft(first, torch.zeros_like(alpha))[1].sum()), 0)
+
+    def test_signed_detail_and_invalid_stencils(self):
+        alpha = torch.ones(7, 7)
+        faces = torch.zeros(7, 7, dtype=torch.long)
+        target = torch.full((7, 7, 3), .5)
+        target[3, 3] = .9
+        prediction = (1 - target).requires_grad_()
+        error, valid = detail_observation(prediction, target, alpha, alpha, faces)
+        center = 3 * 7 + 3
+        self.assertEqual(valid.sum(), 25)
+        self.assertAlmostEqual(float(error[center]), .5 * (.8 * 8 / 9) ** 2, places=6)
+        self.assertIsNone(prediction.grad)
+
+        for field in ('target', 'opacity', 'faces', 'prediction'):
+            rgb, target_alpha, opacity, raster = prediction.detach().clone(), alpha.clone(), alpha.clone(), faces.clone()
+            if field == 'target':
+                target_alpha[3, 2] = 0
+            elif field == 'opacity':
+                opacity[3, 2] = .9
+            elif field == 'faces':
+                raster[3, 2] = 3
+            else:
+                rgb[3, 2] = float('nan')
+            errors, mask = detail_observation(rgb, target, target_alpha, opacity, raster)
+            self.assertFalse(mask[center], field)
+            self.assertTrue(np.isfinite(errors).all(), field)
+
+    def test_detail_aggregation_preserves_fft_and_marks_missing(self):
+        vertices = np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])
+        faces = np.array([[0, 1, 2], [0, 2, 3]])
+        old, _, _, _ = make_graph(vertices, faces)
+        new, _, _, _ = make_graph(vertices, faces)
+        view = (np.array([0, 1]), None, None, None, None,
+                np.array([.3, .2]), np.ones(2, bool), np.array([.4, .9]), np.array([True, False]))
+        add_fft_features(old, [view], .08)
+        add_fft_features(new, [view, view], .08, detail=True)
+        # Count normalization is unaffected when each count and its scale double.
+        np.testing.assert_array_equal(old['node_features'], new['node_features'][:, :13])
+        np.testing.assert_array_equal(new['detail_pixel_count'], [2, 0])
+        self.assertAlmostEqual(new['detail_raw'][0], .4)
+        self.assertTrue(np.isnan(new['detail_raw'][1]))
+        self.assertEqual(new['node_features'][1, -1], 1.)
+        self.assertEqual(new['metadata']['texture_feature_version'], FFT_DETAIL_FEATURE_VERSION)
+        snapshot = policy_graph_state(new)
+        self.assertEqual(RankedFFTFacePolicy(detail=True).encode(snapshot).shape, (2, 32))
+        with self.assertRaisesRegex(ValueError, 'matching graph'):
+            RankedFFTFacePolicy().encode(snapshot)
 
     def test_multiview_mapping_and_versions(self):
         vertices = np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])
