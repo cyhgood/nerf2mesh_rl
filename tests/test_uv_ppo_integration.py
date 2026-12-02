@@ -375,5 +375,58 @@ class UVPPOTest(unittest.TestCase):
             self.assertNotIn('categorical_candidate_order', legacy_result['config'])
             self.assertEqual(len(legacy_result['transitions']), 2)
 
+    def test_completed_legacy_fft_resume_allows_only_disabled_evaluation_default(self):
+        from nerf.refinement_rl import file_sha256
+
+        with tempfile.TemporaryDirectory() as root:
+            ckpt, mesh = Path(root) / 'bootstrap', Path(root) / 'mesh'
+            for path in (ckpt, mesh):
+                path.write_text(path.name)
+            original, resumed = [Path(root) / name for name in ('original', 'resumed')]
+            original.mkdir()
+            resumed.mkdir()
+            full = self.trainer(str(original), str(ckpt), str(mesh))
+            full.opt.ssaa = 1
+            refinement_multiround.run_multiround(full, Dataset(), Dataset(), [0], [1])
+            legacy_path = original / 'trajectory.pt'
+            state = torch.load(legacy_path, map_location='cpu')
+            self.assertTrue(state['completed'])
+            self.assertTrue(state['policy_optimizer']['state'])
+            state['config'].pop('categorical_candidate_order')
+            self.assertNotIn('refine_uv_short_eval', state['config']['options'])
+            torch.save(state, legacy_path)
+            original_hash = file_sha256(legacy_path)
+
+            def resume(**options):
+                trainer = self.trainer(str(resumed), str(ckpt), str(mesh), str(legacy_path), rounds=1)
+                trainer.opt.refine_uv_short_eval = False
+                trainer.opt.ssaa = 1
+                for key, value in options.items():
+                    setattr(trainer.opt, key, value)
+                refinement_multiround.run_multiround(trainer, Dataset(), Dataset(), [0], [1])
+
+            with mock.patch.object(refinement_multiround, 'candidates_in_face_id_order',
+                                   side_effect=AssertionError('legacy FFT must retain rank order')):
+                resume()
+            continued = torch.load(resumed / 'trajectory.pt', map_location='cpu')
+            self.assertNotIn('categorical_candidate_order', continued['config'])
+            self.assertEqual(continued['global_step'], state['global_step'] + 2)
+            self.assertEqual(len(continued['history']), 2)
+            self.assertFalse(continued['completed'])  # No second PPO update yet.
+            for key in ('policy', 'policy_optimizer'):
+                torch.testing.assert_close(continued[key], state[key], rtol=0, atol=0)
+
+            with self.assertRaisesRegex(ValueError, r'options\.refine_uv_short_eval'):
+                resume(refine_uv_short_eval=True)
+            with self.assertRaisesRegex(ValueError, r'options\.ssaa'):
+                resume(ssaa=2)
+            with self.assertRaisesRegex(ValueError, r'ppo\.epochs'):
+                resume(refine_ppo_epochs=9)
+            ckpt.write_text('changed bootstrap')
+            mesh.write_text('changed mesh')
+            with self.assertRaisesRegex(ValueError, r'checkpoint_sha256.*mesh_sha256'):
+                resume()
+            self.assertEqual(file_sha256(legacy_path), original_hash)
+
 
 if __name__ == '__main__': unittest.main()

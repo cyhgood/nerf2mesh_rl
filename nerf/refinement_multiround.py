@@ -434,6 +434,19 @@ def _save(path, state):
     os.replace(temp, path)
 
 
+def _configuration_differences(saved, requested, prefix=''):
+    for key in sorted(saved.keys() | requested.keys()):
+        path = prefix + key
+        if key not in saved:
+            yield path + ' (missing from checkpoint)'
+        elif key not in requested:
+            yield path + ' (missing from current run)'
+        elif isinstance(saved[key], dict) and isinstance(requested[key], dict):
+            yield from _configuration_differences(saved[key], requested[key], path + '.')
+        elif saved[key] != requested[key]:
+            yield path
+
+
 def run_multiround(trainer, train_data, val_data, selection_views, evaluation_views):
     opt = trainer.opt
     horizon = getattr(opt, 'refine_multiround_horizon', 3)
@@ -684,7 +697,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             old_config['ppo'] = dict(old_config['ppo'])
             old_config['ppo'].setdefault('baseline_mode', 'critic')
             if old_config['ppo']['baseline_mode'] != ppo_baseline:
-                raise ValueError('PPO baseline mode mismatch; start a new experiment with actor initialization only')
+                raise ValueError('PPO baseline mode mismatch (ppo.baseline_mode); start a new experiment with actor initialization only')
             old_config['ppo'].setdefault('critic_init', None)
             old_config['ppo'].setdefault('critic_init_sha256', None)
             old_config['ppo'].setdefault('critic_architecture', 'texture_face_value_gnn_budget_v1' if ppo_baseline == 'critic' else None)
@@ -693,7 +706,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         requested_config.pop('action_mode')
         requested_config.pop('allow_stop')
         if old_action_mode != action_mode or old_stop != allow_stop:
-            raise ValueError('Action distribution mismatch; start a new policy from Stage 1')
+            keys = [key for key, previous, current in (('action_mode', old_action_mode, action_mode),
+                                                        ('allow_stop', old_stop, allow_stop)) if previous != current]
+            raise ValueError('Action distribution mismatch ({}); start a new policy from Stage 1'.format(', '.join(keys)))
         old_reward_version = old_config.pop('reward_version', 'strict_observations_v1')
         requested_config.pop('reward_version')
         old_config.pop('reward_missing_rule', None)
@@ -707,7 +722,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             old_reward_weights.append(0.)
         reward_changed = old_reward_version != config['reward_version'] or old_reward_weights != weights
         if not saved['completed'] and reward_changed:
-            raise ValueError('Cannot resume an open segment with a different reward version or weights; use a completed checkpoint or start from Stage 1')
+            keys = [key for key, previous, current in (('reward_version', old_reward_version, config['reward_version']),
+                                                        ('weights', old_reward_weights, weights)) if previous != current]
+            raise ValueError('Cannot resume an open segment with a different reward version or weights ({}); '
+                             'use a completed checkpoint or start from Stage 1'.format(', '.join(keys)))
         if saved['completed']:
             old_config.pop('weights', None)
             requested_config.pop('weights')
@@ -729,12 +747,17 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         requested_architecture = requested_config.pop('policy_architecture')
         if old_policy_type != policy_type or old_architecture != requested_architecture:
             if old_policy_type == policy_type == 'gnn':
-                raise ValueError('GNN architecture/feature version mismatch; old GNN weights cannot be resumed as a texture GNN, retrain from Stage 1')
-            raise ValueError('Policy architecture mismatch: checkpoint is {}, requested {}'.format(old_policy_type, policy_type))
+                raise ValueError('GNN architecture/feature version mismatch (policy_architecture); old GNN weights cannot be resumed as a texture GNN, retrain from Stage 1')
+            raise ValueError('Policy architecture mismatch (policy_type or policy_architecture): checkpoint is {}, requested {}'.format(old_policy_type, policy_type))
         if old_texture_version != requested_texture_version:
-            raise ValueError('Texture feature version mismatch: old GNN checkpoint cannot resume; retrain the texture GNN')
+            raise ValueError('Texture feature version mismatch (texture_feature_version): old GNN checkpoint cannot resume; retrain the texture GNN')
         old_options = dict(old_config.get('options', {}))
         requested_options = dict(requested_config.get('options', {}))
+        # This standalone evaluation switch is absent in older trajectories.
+        # Only its disabled default is equivalent to an omitted flag.
+        for options in (old_options, requested_options):
+            if options.get('refine_uv_short_eval') is False:
+                options.pop('refine_uv_short_eval')
         for key, default in [('refine_candidate_mode', 'area'), ('refine_area_fraction', .4),
                              ('refine_texture_fraction', .1), ('refine_action_mode', 'bernoulli'), ('refine_rank_stop', False)]:
             if key not in old_options and requested_options.get(key, default) == default:
@@ -805,10 +828,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         requested_config.pop('horizon')
         requested_config.pop('silhouette_radius')
         if not saved['completed'] and old_objective != policy_objective:
-            raise ValueError('Cannot resume an open segment from a different policy objective; '
+            raise ValueError('Cannot resume an open segment from a different policy objective (policy_objective); '
                              'resume a completed checkpoint or start from Stage 1')
         if old_feature_version != FEATURE_VERSION and not getattr(opt, 'refine_reinitialize_legacy_policy', False):
-            raise ValueError('Legacy policy has incompatible input dimensions; start from Stage 1 or explicitly use --refine_reinitialize_legacy_policy on a completed trajectory')
+            raise ValueError('Legacy policy has incompatible input dimensions (feature_version); start from Stage 1 or explicitly use --refine_reinitialize_legacy_policy on a completed trajectory')
         if saved['completed']:
             old_config.pop('pixel_regions', None)
             requested_config.pop('pixel_regions', None)
@@ -829,10 +852,14 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                 if key not in old_options:
                     new_options.pop(key, None)
             old_config['options'], requested_config['options'] = old_options, new_options
-        if (old_config != requested_config or
-                (not saved['completed'] and (old_horizon != horizon or old_radius != radius or
-                                              old_objective != policy_objective))):
-            raise ValueError('Resume checkpoint configuration or input file hashes differ')
+        differences = list(_configuration_differences(old_config, requested_config))
+        if not saved['completed']:
+            for key, previous, current in (('horizon', old_horizon, horizon),
+                                           ('silhouette_radius', old_radius, radius)):
+                if previous != current:
+                    differences.append(key)
+        if differences:
+            raise ValueError('Resume checkpoint configuration or input file hashes differ: ' + ', '.join(differences))
         model.vertices = saved['vertices'].to(trainer.device)
         model.triangles = saved['triangles'].to(trainer.device)
         model.vertices_offsets = nn.Parameter(torch.zeros_like(model.vertices))

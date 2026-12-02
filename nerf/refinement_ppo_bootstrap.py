@@ -120,9 +120,11 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
         if not reference or not os.path.isfile(reference):
             raise ValueError('PPO trajectory bootstrap checkpoint is unavailable')
         bootstrap = torch.load(reference, map_location='cpu')
-        if (bootstrap.get('bootstrap_steps') != steps or bootstrap.get('stage0_sha256') != sha256_file(opt.stage0_checkpoint) or
-                bootstrap.get('initial_mesh_sha256') != sha256_file(opt.mesh)):
-            raise ValueError('PPO bootstrap source or warmup differs from the resumed trajectory')
+        expected = {'bootstrap_steps': steps, 'stage0_sha256': sha256_file(opt.stage0_checkpoint),
+                    'initial_mesh_sha256': sha256_file(opt.mesh)}
+        differences = [key for key, value in expected.items() if bootstrap.get(key) != value]
+        if differences:
+            raise ValueError('PPO bootstrap source or warmup differs from the resumed trajectory: ' + ', '.join(differences))
         if getattr(opt, 'refine_uv_resume_audit', False):
             trajectory = os.path.join(output, 'trajectory.pt')
             if bootstrap_resume:
