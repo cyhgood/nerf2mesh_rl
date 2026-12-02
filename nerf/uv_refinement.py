@@ -363,3 +363,89 @@ def restore_uv_state(model, saved):
     model.uv_vertices = uv.to(device=device).clone()
     model.uv_faces = indices.to(device=device, dtype=model.triangles.dtype).clone()
     model.uv_appearance = atlas
+
+
+def freeze_color_networks(model):
+    """Keep original networks in the state dict but exclude them from training."""
+    for name in ('encoder_color', 'color_net', 'specular_net'):
+        module = getattr(model, name, None)
+        if module is None:
+            raise ValueError('UV initialization requires original color module ' + name)
+        for param in module.parameters():
+            param.requires_grad_(False)
+
+
+@torch.no_grad()
+def initialize_uv_joint(model, resolution):
+    """One-time xatlas unwrap and diffuse bake from the already loaded NeRF."""
+    import nvdiffrast.torch as dr
+    from scipy.ndimage import distance_transform_edt
+    if resolution < 2 or getattr(model, 'bound', 2) > 1:
+        raise ValueError('UV joint initialization requires resolution >= 2 and one bounded mesh')
+    if len(model.v_cumsum) != 2 or len(model.f_cumsum) != 2:
+        raise ValueError('UV joint initialization supports one mesh cascade')
+    vertices = (model.vertices + model.vertices_offsets.detach()).detach()
+    uv, uv_faces, _ = unwrap_initial_uv(vertices.cpu().numpy(), model.triangles.cpu().numpy())
+    device = vertices.device
+    vt = torch.as_tensor(uv, dtype=torch.float32, device=device)
+    ft = torch.as_tensor(uv_faces, dtype=torch.int32, device=device)
+    clip = torch.cat((2 * vt - 1, torch.zeros_like(vt[:, :1]), torch.ones_like(vt[:, :1])), dim=-1)
+    raster, _ = dr.rasterize(model.glctx, clip.unsqueeze(0), ft, (resolution, resolution))
+    xyz, _ = dr.interpolate(vertices.unsqueeze(0), raster, model.triangles)
+    mask = raster[0, ..., 3] > 0
+    if not mask.any():
+        raise ValueError('UV unwrap did not rasterize any atlas texels')
+    points = xyz[0][mask]
+    diffuse = torch.cat([model.geo_feat(chunk).float()[:, :3] for chunk in points.split(640000)], dim=0)
+    if not torch.isfinite(diffuse).all():
+        raise ValueError('Stage 0 diffuse bake contains nonfinite colors')
+    image = torch.zeros(resolution, resolution, 3, device=device)
+    image[mask] = diffuse.clamp(1e-4, 1 - 1e-4)
+    filled = image.cpu().numpy()
+    mask_numpy = mask.cpu().numpy()
+    nearest = distance_transform_edt(~mask_numpy, return_distances=False, return_indices=True)
+    filled = filled[tuple(nearest)]
+    atlas = UVAppearance(resolution, resolution).to(device)
+    atlas.base_logits.copy_(torch.logit(torch.as_tensor(filled, device=device)).permute(2, 0, 1)[None])
+    freeze_color_networks(model)
+    model.uv_vertices = vt
+    model.uv_faces = ft
+    model.uv_appearance = atlas
+    model.uv_joint_enabled = True
+    model.refinement_event = None
+    return {'version': UV_STATE_VERSION, 'resolution': resolution,
+            'initialization': 'Stage 0 diffuse logits baked once; world ray coefficients initialized to zero',
+            'valid_texels': int(mask.sum().item()), 'background_fill': 'nearest valid UV texel'}
+
+
+def validate_uv_checkpoint(saved, resolution):
+    """Reject partial or internally inconsistent UV and model state."""
+    uv_state = saved.get('uv_state')
+    model_state = saved.get('model')
+    if not isinstance(uv_state, dict) or not isinstance(model_state, dict):
+        raise ValueError('UV checkpoint requires both UV and model states')
+    weights = uv_state.get('appearance', {})
+    if set(weights) != {'base_logits', 'direction_coefficients'}:
+        raise ValueError('UV checkpoint has incomplete atlas parameters')
+    for name, value in weights.items():
+        key = 'uv_appearance.' + name
+        if (not torch.is_tensor(value) or key not in model_state or not torch.is_tensor(model_state[key]) or
+                not torch.equal(value.cpu(), model_state[key].cpu())):
+            raise ValueError('UV checkpoint atlas copies do not match: ' + name)
+    if weights['base_logits'].shape != (1, 3, resolution, resolution):
+        raise ValueError('UV checkpoint atlas resolution does not match configuration')
+
+
+def validate_uv_optimizer(optimizer, model):
+    """Check Adam state, trainable atlas groups and excluded frozen colors."""
+    params = [p for group in optimizer.param_groups for p in group['params']]
+    for parameter in [model.vertices_offsets] + list(model.uv_appearance.parameters()):
+        if sum(p is parameter for p in params) != 1:
+            raise ValueError('UV optimizer parameter missing or duplicated')
+        for key, value in optimizer.state.get(parameter, {}).items():
+            if key != 'step' and torch.is_tensor(value) and value.shape != parameter.shape:
+                raise ValueError('UV optimizer state shape mismatch: ' + key)
+    for name in ('encoder_color', 'color_net', 'specular_net'):
+        for parameter in getattr(model, name).parameters():
+            if parameter.requires_grad or any(p is parameter for p in params):
+                raise ValueError('Original color network is not frozen and excluded: ' + name)

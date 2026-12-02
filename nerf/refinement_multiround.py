@@ -540,6 +540,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
               'texture_definition': TEXTURE_DEFINITION if policy_type == 'gnn' or weights[3] > 0 else None,
               'advantage_config': {'baseline': advantage_baseline, 'scale': advantage_scale, 'clip': advantage_clip},
               'lineage_missing_rule': 'renormalize positive-area valid children; otherwise retain valid local reward'}
+    if getattr(opt, 'stage1_uv_joint', False):
+        from nerf.uv_refinement import UV_STATE_VERSION
+        config['uv_joint'] = {'version': UV_STATE_VERSION, 'atlas_size': opt.stage1_uv_atlas_size,
+                              'vertex_adam': 'old moments retained; new midpoint moments zero; shared step retained',
+                              'appearance': 'sigmoid(base logit + world camera-to-surface ray direction dot RGB coefficients)'}
     if fft_mode:
         from nerf.refinement_fft import FFT_FEATURE_VERSION, FFT_POLICY_VERSION, FFT_REWARD_VERSION, FFT_DEFINITION
         config.update(texture_feature_version=FFT_FEATURE_VERSION, policy_architecture=FFT_POLICY_VERSION,
@@ -575,7 +580,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'stage1_recovery_checkpoint', 'stage1_recovery_output', 'stage1_resume_checkpoint',
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
                         'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
-                        'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff'}
+                        'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff',
+                        'stage1_uv_joint', 'stage1_uv_atlas_size'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource
@@ -815,13 +821,31 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         model.vertices_offsets = nn.Parameter(torch.zeros_like(model.vertices))
         model.v_cumsum = saved['v_cumsum']
         model.f_cumsum = saved['f_cumsum']
-        model.load_state_dict(saved['model'])
+        if getattr(opt, 'stage1_uv_joint', False):
+            from nerf.uv_refinement import restore_uv_state, freeze_color_networks, validate_uv_checkpoint
+            if 'uv_state' not in saved:
+                raise ValueError('UV trajectory checkpoint is missing UV state')
+            validate_uv_checkpoint(saved, opt.stage1_uv_atlas_size)
+            restore_uv_state(model, saved['uv_state'])
+            freeze_color_networks(model)
+            model.uv_joint_enabled = True
+            model.refinement_event = None
+        elif 'uv_state' in saved:
+            raise ValueError('UV trajectory requires --stage1_uv_joint')
+        model.load_state_dict(saved['model'], strict=True)
         model.triangles_errors = torch.zeros(len(model.triangles), device=trainer.device)
         model.triangles_errors_cnt = torch.zeros(len(model.triangles), device=trainer.device)
         trainer.optimizer = trainer.optimizer_fn(model)
-        trainer.optimizer.load_state_dict(saved['mesh_optimizer'])
-        trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+        if getattr(opt, 'stage1_uv_joint', False):
+            trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+            trainer.optimizer.load_state_dict(saved['mesh_optimizer'])
+        else:
+            trainer.optimizer.load_state_dict(saved['mesh_optimizer'])
+            trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
         trainer.lr_scheduler.load_state_dict(saved['mesh_scheduler'])
+        if getattr(opt, 'stage1_uv_joint', False):
+            from nerf.uv_refinement import validate_uv_optimizer
+            validate_uv_optimizer(trainer.optimizer, model)
         trainer.scaler.load_state_dict(saved['scaler'])
         trainer.global_step = saved['global_step']
         if old_feature_version == FEATURE_VERSION:
@@ -884,6 +908,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                  'ema_warmup': ema_warmup,
                  'reward_transition': reward_transition,
                  'generator_state': generator.get_state(), 'history': history, 'transitions': transitions}
+        if getattr(opt, 'stage1_uv_joint', False):
+            from nerf.uv_refinement import capture_uv_state
+            state['uv_state'] = capture_uv_state(model)
         if ppo_enabled:
             if critic is not None:
                 state['ppo_critic'] = critic.state_dict()
@@ -970,8 +997,15 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                              generator=generator, allow_stop=allow_stop)
                      if action_mode == 'categorical' else
                      SequentialFaceDecisions(policy, visible, features, opt.refine_face_budget, generator=generator, graph=graph_state))
-        model.refine_and_decimate(export_mesh=False, candidate_order=visible,
+        if getattr(opt, 'stage1_uv_joint', False):
+            from nerf.uv_refinement import refine_uv_transaction
+            candidate_mask = np.zeros(count, dtype=bool)
+            candidate_mask[visible] = True
+            refine_uv_transaction(model, trainer.optimizer, candidate_mask, candidate_order=visible,
                                   max_added_faces=opt.refine_face_budget, decision_fn=decisions)
+        else:
+            model.refine_and_decimate(export_mesh=False, candidate_order=visible,
+                                      max_added_faces=opt.refine_face_budget, decision_fn=decisions)
         selection_seconds = selection_observation_seconds + time.perf_counter() - policy_start if short_comparison else None
         event = copy.deepcopy(model.refinement_event)
         considered_count = event['considered_count']
@@ -988,7 +1022,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             indices = training_indices(opt.seed, len(train_data.poses), trainer.global_step, trainer.global_step + round_train_steps)
         else:
             indices = np.random.RandomState(step_seed).choice(len(train_data.poses), round_train_steps).tolist()
-        training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta)
+        if getattr(opt, 'stage1_uv_joint', False):
+            training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta, reset_optimizer=False)
+        else:
+            training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta)
         if graph_files is not None:
             updated_selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture, fft_cutoff=fft_cutoff if fft_mode else None)
                                  if ppo_enabled else _observe(trainer, val_data, selection_views, texture=use_texture))

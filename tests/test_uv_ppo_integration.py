@@ -1,0 +1,163 @@
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+import numpy as np
+import torch
+from nerf import refinement_multiround
+from nerf.uv_refinement import UVAppearance, freeze_color_networks
+
+
+class Dataset:
+    poses = [0, 1]
+    images = True
+    def collate(self, index):
+        return {'index': index[0], 'images': torch.ones(1, 3, 4), 'H': 1, 'W': 3}
+
+
+class Model(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.vertices = torch.tensor([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])
+        self.triangles = torch.tensor([[0, 1, 2], [0, 2, 3]], dtype=torch.int32)
+        self.vertices_offsets = torch.nn.Parameter(torch.zeros_like(self.vertices))
+        self.v_cumsum = np.array([0, 4]); self.f_cumsum = np.array([0, 2])
+        self.triangles_errors = torch.zeros(2); self.triangles_errors_cnt = torch.zeros(2)
+        self.parent_face_id = None; self.refinement_event = None
+        self.uv_vertices = torch.tensor([[0., 0.], [1., 0.], [1., 1.], [0., 1.]])
+        self.uv_faces = self.triangles.clone(); self.uv_appearance = UVAppearance(4, 4)
+        self.uv_joint_enabled = True
+        self.encoder_color = torch.nn.Linear(1, 1); self.color_net = torch.nn.Linear(1, 1)
+        self.specular_net = torch.nn.Linear(1, 1)
+        freeze_color_networks(self)
+
+
+class UVPPOTest(unittest.TestCase):
+    def trainer(self, output, ckpt, mesh, resume='', rounds=2):
+        opt = SimpleNamespace(refine_rl=True, refine_compare_random=False, refine_rl_eval=False,
+            refine_face_budget=2, refine_multiround_rounds=rounds, refine_multiround_horizon=2, refine_rl_lr=.01,
+            refine_multiround_gamma=.9, refine_multiround_sil_weight=0., refine_multiround_rgb_weight=1.,
+            refine_multiround_face_cost=0., refine_multiround_grad_weight=0., refine_rl_reward_views=[0],
+            ckpt=ckpt, mesh=mesh, seed=42, refine_experiment_steps=2, refine_experiment_output=output,
+            refine_multiround_resume=resume, refine=True, refine_update_method='ppo', refine_ppo_baseline='leave_one_out',
+            refine_policy='gnn', refine_action_mode='categorical', refine_texture_observation='fft',
+            refine_candidate_mode='area', stage1_uv_joint=True, stage1_uv_atlas_size=4, train_split='train')
+        model = Model()
+        opt_fn = lambda m: torch.optim.Adam([m.vertices_offsets] + list(m.uv_appearance.parameters()), lr=.01)
+        sched_fn = lambda o: torch.optim.lr_scheduler.LambdaLR(o, lambda step: .99 ** step)
+        optimizer = opt_fn(model)
+        trainer = SimpleNamespace(opt=opt, model=model, device=torch.device('cpu'), global_step=0,
+            criterion=torch.nn.SmoothL1Loss(reduction='none'), scaler=torch.cuda.amp.GradScaler(enabled=False),
+            optimizer_fn=opt_fn, lr_scheduler_fn=sched_fn, optimizer=optimizer, lr_scheduler=sched_fn(optimizer),
+            post_train_step=lambda: None, log=lambda *x: None)
+        def evaluate(data):
+            model.triangles_errors_id = torch.tensor([[0, min(1, len(model.triangles)-1), -1]])
+            model.refinement_alpha = torch.tensor([[.6, .8, 0.]])
+            value = float(model.uv_appearance.base_logits.detach().sigmoid().mean())
+            return torch.full((1, 3, 3), value), None, torch.ones(1, 3, 3), None
+        trainer.eval_step = evaluate
+        trainer.train_step = lambda data: (None, None,
+            (model.uv_appearance.base_logits.sigmoid() - .8).square().mean() +
+            (model.vertices_offsets - .1).square().mean() + model.uv_appearance.direction_coefficients.square().mean())
+        return trainer
+
+    def test_bootstrap_and_trajectory_resume(self):
+        from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
+        with tempfile.TemporaryDirectory() as root:
+            stage0, mesh = os.path.join(root, 'stage0'), os.path.join(root, 'mesh')
+            for path in (stage0, mesh):
+                with open(path, 'w') as f: f.write(path)
+            full_dir, partial_dir, resume_dir = [os.path.join(root, name) for name in ('full', 'partial', 'resume')]
+            def make(output, resume=''):
+                obj = self.trainer(output, 'scratch', mesh, resume)
+                obj.opt.stage = 1; obj.opt.refine_mode = 'local'; obj.opt.bound = 1
+                obj.opt.ind_dim = 0; obj.opt.gui = False
+                obj.opt.refine_multiround = True; obj.opt.stage0_checkpoint = stage0
+                obj.opt.refine_ppo_bootstrap_steps = 2; obj.opt.refine_selection_views = [0]
+                obj.opt.refine_evaluation_views = [1]
+                obj.uv_joint_initialization = {'version': 'test'}
+                return obj
+            torch.manual_seed(2); full = make(full_dir)
+            run_ppo_bootstrap(full, Dataset(), Dataset())
+            bootstrap = torch.load(os.path.join(full_dir, 'bootstrap_stage1.pt'), map_location='cpu')
+            self.assertIn('uv_state', bootstrap)
+            from nerf.uv_refinement import validate_uv_checkpoint
+            with self.assertRaisesRegex(ValueError, 'resolution'):
+                validate_uv_checkpoint(bootstrap, 8)
+            corrupted = dict(bootstrap); corrupted['model'] = dict(bootstrap['model'])
+            corrupted['model']['uv_appearance.base_logits'] = corrupted['model']['uv_appearance.base_logits'] + 1
+            with self.assertRaisesRegex(ValueError, 'copies do not match'):
+                validate_uv_checkpoint(corrupted, 4)
+            torch.manual_seed(2); partial = make(partial_dir)
+            real_save = refinement_multiround._save
+            def interrupted(path, state):
+                real_save(path, state)
+                raise RuntimeError('interrupted')
+            with mock.patch.object(refinement_multiround, '_save', side_effect=interrupted):
+                with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                    run_ppo_bootstrap(partial, Dataset(), Dataset())
+            bootstrap_dir = os.path.join(root, 'bootstrap_resume')
+            bootstrap_restart = make(bootstrap_dir, os.path.join(full_dir, 'bootstrap_stage1.pt'))
+            run_ppo_bootstrap(bootstrap_restart, Dataset(), Dataset())
+            bootstrap_result = torch.load(os.path.join(bootstrap_dir, 'trajectory.pt'), map_location='cpu')
+            restored = make(resume_dir, os.path.join(partial_dir, 'trajectory.pt'))
+            run_ppo_bootstrap(restored, Dataset(), Dataset())
+            a = torch.load(os.path.join(full_dir, 'trajectory.pt'), map_location='cpu')
+            b = torch.load(os.path.join(resume_dir, 'trajectory.pt'), map_location='cpu')
+            self.assertEqual(a['global_step'], 6)
+            self.assertGreater(len(a['triangles']), 2)
+            torch.testing.assert_close(a['uv_state']['uv_faces'], b['uv_state']['uv_faces'])
+            torch.testing.assert_close(a['uv_state']['appearance']['base_logits'], b['uv_state']['appearance']['base_logits'])
+            torch.testing.assert_close(a['uv_state']['appearance']['base_logits'], bootstrap_result['uv_state']['appearance']['base_logits'])
+            self.assertEqual(a['mesh_scheduler']['last_epoch'], b['mesh_scheduler']['last_epoch'])
+            self.assertEqual(a['mesh_scheduler']['last_epoch'], 6)
+
+    def test_ppo_transaction_resume_matches_uninterrupted(self):
+        with tempfile.TemporaryDirectory() as root:
+            ckpt, mesh = os.path.join(root, 'bootstrap'), os.path.join(root, 'mesh')
+            for p in (ckpt, mesh):
+                with open(p, 'w') as f: f.write(p)
+            dirs = [os.path.join(root, x) for x in ('full', 'interrupted', 'resume')]
+            for p in dirs: os.mkdir(p)
+            torch.manual_seed(2)
+            full = self.trainer(dirs[0], ckpt, mesh)
+            initial_atlas = full.model.uv_appearance.base_logits.detach().clone()
+            refinement_multiround.run_multiround(full, Dataset(), Dataset(), [0], [1])
+            torch.manual_seed(2)
+            partial = self.trainer(dirs[1], ckpt, mesh)
+            real_save = refinement_multiround._save
+            def stop_after_save(path, state):
+                real_save(path, state)
+                raise RuntimeError('simulated interruption')
+            with mock.patch.object(refinement_multiround, '_save', side_effect=stop_after_save):
+                with self.assertRaisesRegex(RuntimeError, 'interruption'):
+                    refinement_multiround.run_multiround(partial, Dataset(), Dataset(), [0], [1])
+            restored = self.trainer(dirs[2], ckpt, mesh, os.path.join(dirs[1], 'trajectory.pt'))
+            refinement_multiround.run_multiround(restored, Dataset(), Dataset(), [0], [1])
+            a = torch.load(os.path.join(dirs[0], 'trajectory.pt'), map_location='cpu')
+            b = torch.load(os.path.join(dirs[2], 'trajectory.pt'), map_location='cpu')
+            self.assertGreater(len(a['triangles']), 2)
+            self.assertEqual(a['global_step'], 4)
+            self.assertGreater(a['ppo_history'][0]['batch']['valid_actor_samples'], 0)
+            self.assertEqual(len(a['ppo_history'][0]['epochs']), 3)
+            self.assertFalse(torch.equal(initial_atlas, a['uv_state']['appearance']['base_logits']))
+            torch.testing.assert_close(a['vertices'], b['vertices'])
+            torch.testing.assert_close(a['triangles'], b['triangles'])
+            torch.testing.assert_close(a['uv_state']['uv_faces'], b['uv_state']['uv_faces'])
+            torch.testing.assert_close(a['uv_state']['uv_vertices'], b['uv_state']['uv_vertices'])
+            for k in a['uv_state']['appearance']:
+                torch.testing.assert_close(a['uv_state']['appearance'][k], b['uv_state']['appearance'][k])
+            for k in a['policy']:
+                torch.testing.assert_close(a['policy'][k], b['policy'][k])
+            for parameter_id, state in a['mesh_optimizer']['state'].items():
+                for key, value in state.items():
+                    other = b['mesh_optimizer']['state'][parameter_id][key]
+                    if torch.is_tensor(value): torch.testing.assert_close(value, other)
+                    else: self.assertEqual(value, other)
+            self.assertEqual(a['mesh_scheduler']['last_epoch'], 4)
+            self.assertEqual(b['mesh_scheduler']['last_epoch'], 4)
+            self.assertTrue(all(not p.requires_grad for p in restored.model.color_net.parameters()))
+
+
+if __name__ == '__main__': unittest.main()

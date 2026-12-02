@@ -30,6 +30,8 @@ if __name__ == '__main__':
     parser.add_argument('--ckpt', type=str, default='latest') #加载最近一次checkpoint --scratch 从当前阶段重新开始
     parser.add_argument('--stage0_checkpoint', type=str, default='', help='explicit Stage 0 network initialization for Stage 1; validates critical weights')
     parser.add_argument('--stage1_full_report', action='store_true', help='record full Stage 1 test metrics and provenance')
+    parser.add_argument('--stage1_uv_joint', action='store_true', help='experimental PPO joint UV atlas and geometry training')
+    parser.add_argument('--stage1_uv_atlas_size', type=int, default=512)
     parser.add_argument('--stage1_short_compare', action='store_true', help='run the opt-in 6000-step validation-only comparison schedule')
     parser.add_argument('--stage1_recovery_checkpoint', type=str, default='', help='completed Stage 1 checkpoint to evaluate and export without training')
     parser.add_argument('--stage1_recovery_output', type=str, default='', help='new output directory for recovery evaluation and export')
@@ -252,6 +254,11 @@ if __name__ == '__main__':
         if opt.ckpt == 'scratch' and os.path.isdir(opt.workspace) and os.listdir(opt.workspace):
             parser.error('Use a new empty workspace for a scratch full Stage 1 comparison')
 
+    if opt.stage1_uv_joint and (opt.stage != 1 or opt.refine_update_method != 'ppo' or not opt.refine_multiround or
+                               not opt.refine_rl or opt.refine_mode != 'local' or opt.bound > 1 or opt.ind_dim != 0 or
+                               opt.refine_ppo_bootstrap_steps < 1 or opt.stage1_short_compare or opt.ckpt != 'scratch' or
+                               opt.stage1_uv_atlas_size < 2 or opt.refine_gradient_ema_warmup_steps != 0):
+        parser.error('UV joint mode requires bounded single-cascade Stage 1 PPO bootstrap, local refinement, --ckpt scratch, no extra EMA warmup, atlas size >= 2')
     if opt.refine_texture_observation == 'fft':
         if (opt.refine_update_method != 'ppo' or opt.refine_policy != 'gnn' or opt.refine_action_mode != 'categorical'
                 or opt.refine_candidate_mode != 'area' or opt.refine_candidate_fraction != .5
@@ -412,6 +419,12 @@ if __name__ == '__main__':
         scheduler = lambda optimizer: optim.lr_scheduler.LambdaLR(optimizer, lambda iter: 0.1 ** min(iter / opt.iters, 1))
 
         trainer = Trainer('ngp', opt, model, device=device, workspace=opt.workspace, optimizer=optimizer, criterion=criterion, ema_decay=0.95 if opt.stage == 0 else None, fp16=opt.fp16, lr_scheduler=scheduler, scheduler_update_every_step=True, use_checkpoint=opt.ckpt, eval_interval=eval_interval, save_interval=save_interval)
+        if opt.stage1_uv_joint and not opt.refine_multiround_resume:
+            from nerf.uv_refinement import initialize_uv_joint
+            trainer.uv_joint_initialization = initialize_uv_joint(trainer.model, opt.stage1_uv_atlas_size)
+            trainer.optimizer = trainer.optimizer_fn(trainer.model)
+            trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+            trainer.log('[INFO] UV joint initialization: {}'.format(trainer.uv_joint_initialization))
         if opt.stage1_short_compare and trainer.global_step > 0:
             # A milestone checkpoint can be inside an epoch; continue from its
             # global sample index rather than dropping the remainder.

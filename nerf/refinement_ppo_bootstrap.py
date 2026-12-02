@@ -132,11 +132,29 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
         if bootstrap_resume:
             from nerf.stage1_topology_checkpoint import restore_topology
             restore_topology(trainer.model, bootstrap['stage1_topology'], bootstrap['model']['vertices_offsets'], trainer.device)
+            if getattr(opt, 'stage1_uv_joint', False):
+                from nerf.uv_refinement import restore_uv_state, freeze_color_networks, validate_uv_checkpoint
+                if 'uv_state' not in bootstrap:
+                    raise ValueError('UV joint bootstrap checkpoint has no UV state')
+                validate_uv_checkpoint(bootstrap, opt.stage1_uv_atlas_size)
+                restore_uv_state(trainer.model, bootstrap['uv_state'])
+                freeze_color_networks(trainer.model)
+                trainer.model.uv_joint_enabled = True
+                trainer.model.refinement_event = None
+            elif 'uv_state' in bootstrap:
+                raise ValueError('UV bootstrap requires --stage1_uv_joint')
             trainer.model.load_state_dict(bootstrap['model'], strict=True)
             trainer.optimizer = trainer.optimizer_fn(trainer.model)
-            trainer.optimizer.load_state_dict(bootstrap['mesh_optimizer'])
-            trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+            if getattr(opt, 'stage1_uv_joint', False):
+                trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
+                trainer.optimizer.load_state_dict(bootstrap['mesh_optimizer'])
+            else:
+                trainer.optimizer.load_state_dict(bootstrap['mesh_optimizer'])
+                trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
             trainer.lr_scheduler.load_state_dict(bootstrap['mesh_scheduler'])
+            if getattr(opt, 'stage1_uv_joint', False):
+                from nerf.uv_refinement import validate_uv_optimizer
+                validate_uv_optimizer(trainer.optimizer, trainer.model)
             trainer.scaler.load_state_dict(bootstrap['scaler'])
             trainer.global_step = bootstrap['global_step']
             if short_comparison:
@@ -162,6 +180,8 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
             if short_comparison:
                 _train_branch(trainer, train_data, indices, opt.seed, trainer._ppo_bootstrap_vertex_state,
                               getattr(opt, 'refine_gradient_ema_beta', .9))
+            elif getattr(opt, 'stage1_uv_joint', False):
+                _train_branch(trainer, train_data, indices, opt.seed, reset_optimizer=False)
             else:
                 _train_branch(trainer, train_data, indices, opt.seed)
         finally:
@@ -173,6 +193,10 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
                      'initial_mesh': os.path.abspath(opt.mesh), 'initial_mesh_sha256': sha256_file(opt.mesh),
                      'mesh_optimizer': trainer.optimizer.state_dict(), 'mesh_scheduler': trainer.lr_scheduler.state_dict(),
                      'scaler': trainer.scaler.state_dict(), 'bootstrap_seconds': time.perf_counter() - started}
+        if getattr(opt, 'stage1_uv_joint', False):
+            from nerf.uv_refinement import capture_uv_state
+            bootstrap['uv_state'] = capture_uv_state(trainer.model)
+            bootstrap['uv_initialization'] = trainer.uv_joint_initialization
         if short_comparison:
             bootstrap['vertex_gradient_state'] = trainer._ppo_bootstrap_vertex_state
             short_before = bootstrap['bootstrap_seconds']

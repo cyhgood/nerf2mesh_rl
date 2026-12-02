@@ -173,8 +173,43 @@ class SilhouetteTest(unittest.TestCase):
                 output['image'].sum().backward()
                 self.assertGreater(float(offsets.grad.abs().sum()), 0.)
                 self.assertGreater(float(atlas.base_logits.grad.abs().sum()), 0.)
+                self.assertGreater(float(atlas.direction_coefficients.grad.abs().sum()), 0.)
                 self.assertTrue(torch.isfinite(offsets.grad).all())
                 self.assertTrue(torch.isfinite(atlas.base_logits.grad).all())
+
+    @unittest.skipUnless(torch.cuda.is_available() and nvdiffrast is not None,
+                         'CUDA and nvdiffrast required')
+    def test_real_uv_cuda_gradient_and_split_continuity(self):
+        import numpy as np
+        from nerf.uv_refinement import UVAppearance, refine_uv_transaction
+        def scale_img_hwc(value, size, mag='bilinear', min='bilinear'):
+            return F.interpolate(value.permute(2, 0, 1)[None], size=size,
+                                 mode=mag if size[0] >= value.shape[0] else min)[0].permute(1, 2, 0)
+        render, = load_methods('nerf/renderer.py', 'NeRFRenderer', ['render_stage1'],
+                               {'__package__': 'nerf', 'torch': torch, 'F': F, 'dr': nvdiffrast,
+                                'scale_img_hwc': scale_img_hwc,
+                                'scale_img_hw': lambda value, size, **kwargs: F.interpolate(value[None, None], size=size, mode='nearest')[0, 0]})
+        context = nvdiffrast.RasterizeCudaContext()
+        v = torch.tensor([[-.7, -.7, 0.], [.7, -.7, 0.], [.7, .7, 0.], [-.7, .7, 0.]], device='cuda')
+        tri = torch.tensor([[0, 1, 2], [0, 2, 3]], dtype=torch.int32, device='cuda')
+        atlas = UVAppearance(16, 16).cuda()
+        with torch.no_grad(): atlas.base_logits[0, 0] = torch.arange(16, device='cuda').float().repeat(16, 1) / 16
+        model = SimpleNamespace(opt=SimpleNamespace(ssaa=1, fp16=False, pos_gradient_boost=1,
+                                enable_offset_nerf_grad=False, refine_multiround=True),
+                                vertices=v, vertices_offsets=torch.nn.Parameter(torch.zeros_like(v)), triangles=tri,
+                                glctx=context, individual_dim=0, uv_joint_enabled=True,
+                                uv_vertices=(v[:, :2] + 1) / 2, uv_faces=tri.clone(), uv_appearance=atlas,
+                                v_cumsum=np.array([0, 4]), f_cumsum=np.array([0, 2]),
+                                triangles_errors=torch.zeros(2, device='cuda'), triangles_errors_cnt=torch.zeros(2, device='cuda'),
+                                parent_face_id=None, refinement_event=None)
+        optimizer = torch.optim.Adam([model.vertices_offsets] + list(atlas.parameters()), lr=.001)
+        rays = torch.ones(32 * 32, 3, device='cuda')
+        before = render(model, rays, rays, torch.eye(4, device='cuda'), 32, 32)['image']
+        grads = torch.autograd.grad(before.sum(), [model.vertices_offsets, atlas.base_logits])
+        self.assertTrue(all(torch.isfinite(g).all() and g.abs().sum() > 0 for g in grads))
+        refine_uv_transaction(model, optimizer, np.array([True, False]), max_added_faces=2)
+        after = render(model, rays, rays, torch.eye(4, device='cuda'), 32, 32)['image']
+        self.assertLess(float((before.detach() - after.detach()).abs().mean()), .01)
 
     @unittest.skipUnless(torch.cuda.is_available() and nvdiffrast is not None,
                          'CUDA and nvdiffrast required')

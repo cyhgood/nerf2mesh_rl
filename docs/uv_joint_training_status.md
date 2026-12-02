@@ -1,47 +1,46 @@
-# Stage 1 UV joint training: prerequisite status
+# Experimental Stage 1 UV/PPO joint training
 
-The UV joint training mode is **not yet available**. `nerf/uv_refinement.py`
-contains standalone building blocks. The renderer and optimizer parameter selection now contain an internal UV branch, but no command-line mode enables it; the default renderer, checkpoint, RL reward and training flow are unchanged.
+`--stage1_uv_joint` enables the experimental single-cascade bounded Stage 1
+PPO bootstrap path. It unwraps the initial mesh once with xatlas, validates that
+UV face corners preserve geometry face order, and bakes Stage 0 diffuse RGB to
+float atlas logits. Uncovered texels are initialized from the nearest covered
+texel; nine view coefficients start at zero. The color hash grid, color network
+and specular network are frozen and omitted from the UV optimizer.
 
-`remap_split_uv` follows the output geometry's actual face corners and
-`parent_face_id`, with split events checked against parent geometry. It shares
-UV midpoints only when the two UV endpoint indices are the same. Seams with
-separate UV indices get separate midpoints. `validate_split_vertex_mapping`
-checks that old vertices retain their indices and positions and that each new
-vertex is the corresponding edge midpoint; callers must use it before state
-migration. Cascaded or reordered geometries are rejected if they violate those
-conditions.
+The renderer interpolates per-corner UV coordinates with nvdiffrast and samples
+float atlases. For the normalized world-space camera-to-surface ray `d`, RGB is
+`sigmoid(base_logits(u,v) + C(u,v) @ d)` with 3 base and 9 coefficient channels.
+Tensor row zero corresponds to `v=0`; bilinear sampling uses
+`align_corners=False` and border padding. RL observations and errors use this
+same RGB rendering.
 
-`migrate_adam_vertex_parameter` supports standard PyTorch Adam/AdamW. It keeps
-the optimizer instance, parameter groups, other parameter states and scheduler;
-old vertex moments are preserved and newly created midpoint moments are zero.
-Adam's scalar parameter step is preserved, so new vertices inherit that step
-for bias correction. This is an explicit approximation; fresh per-vertex Adam
-steps would require another optimizer design. Unsupported or incomplete state
-fails before mutating the optimizer.
+Each PPO local edge update is staged by `refine_uv_transaction`. It validates
+actual geometry and the parent map before committing geometry, UV topology and
+Adam migration. A geometry midpoint is shared; UV midpoints are shared only when
+the two UV endpoint indices agree. The optimizer and scheduler are not rebuilt
+between UV segments. Old vertex Adam moments are copied, new midpoint moments
+are zero. Adam has one scalar step per tensor, so midpoint vertices retain the
+old tensor's step for bias correction; this is not a per-vertex fresh Adam step.
+On commit failure geometry, UV and optimizer parameter state are rolled back.
+Policy sampling side effects are not rolled back; the raised exception aborts
+the run and the previous checkpoint must be used to resume.
 
-`UVAppearance` is a floating-point atlas sampler used by an internal, disabled renderer branch: for world-space camera-to-surface unit ray direction `d`, it
-computes `sigmoid(base_logits(u,v) + C(u,v) @ d)`. `base_logits` has 3 channels
-and `C` has 9. Tensor row zero corresponds to `v=0`; bilinear sampling uses
-`align_corners=False` and border padding. No Stage 0 baking has been wired in.
+Bootstrap and trajectory checkpoints save a versioned UV state with geometry
+fingerprint, UV coordinates and faces, both float atlases, model, mesh optimizer,
+scheduler, scaler and PPO state. Atlas versions, geometry, dimensions, duplicate
+atlas contents and optimizer parameter/state shapes are checked during restore.
+Old non-UV mode and checkpoints retain their existing paths. UV joint mode is
+limited to `--ckpt scratch`, explicit Stage 0 bootstrap, `--refine_mode local`,
+`--refine_update_method ppo`, one cascade (`--bound 1`), `--ind_dim 0`, and no
+extra EMA warmup. Resume via `--refine_multiround_resume` with the same options;
+only checkpoints written by the UV mode are accepted.
 
-Before exposing an executable option, the following must be implemented and
-validated together:
-
-* The standalone one-time xatlas unwrap validates face-corner order. It still must be connected to initialization and record provenance.
-* An internal `render_stage1` UV interpolation/sampling branch and UV-only optimizer parameter selection exist but are not enabled by a CLI. They need CUDA SSAA and antialiasing verification, proper initialization, and frozen original color networks. The RGB used by RL must be the new output.
-* A standalone transaction stages split UV propagation and validated vertex/Adam migration and rolls back geometry and optimizer state on errors. Integrate it into the topology update. Existing `refine_and_decimate` replaces
-  `vertices_offsets`; `_train_branch` otherwise reconstructs the optimizer and
-  scheduler. The UV path must never take that reset route.
-* Connect the standalone versioned UV state serializer to checkpoint flows. Save and strictly restore UV vertices, UV face indices, both float atlases,
-  topology, model, optimizer, scheduler, scaler, provenance and progress in
-  both PPO and ordinary Stage 1 checkpoint flows. Atomicity is needed if a
-  topology or checkpoint operation fails.
-* Test on the actual CUDA rasterizer and local Lego data, including
-  optimization → policy refinement → optimization and interruption recovery.
-  Existing FFT-policy features have compatible interfaces but a changed RGB and
-  vertex-gradient distribution; performance on atlas rendering is unverified.
-  A policy checkpoint must not be presented as validated for the new renderer.
-
-The repository already imports `xatlas` and `nvdiffrast` for Stage 1 export and
-rendering, so these prerequisites did not introduce an additional package.
+CPU tests exercise UV initialization via a rasterizer stub, renderer gradients
+via a rasterizer stub, shared-edge and seam maps, atomic failure rollback, and
+bootstrap/trajectory interruption recovery through a small PPO cycle. They do
+not verify xatlas or nvdiffrast behavior on CUDA. `test_real_uv_cuda_gradient_and_split_continuity`
+in `tests/test_stage1_silhouette.py` requires an actual CUDA/nvdiffrast setup;
+the full short Lego cycle and GPU resume must also be run locally before making
+claims about numerical results. Existing FFT policies have compatible input
+interfaces but were trained under a different RGB/geometry distribution and
+have not been validated as adapted to UV appearance.

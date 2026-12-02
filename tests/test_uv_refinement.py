@@ -163,6 +163,35 @@ class UVRefinementTest(unittest.TestCase):
         torch.testing.assert_close(model.triangles, torch.tensor(faces))
         torch.testing.assert_close(model.uv_faces, torch.tensor(faces))
 
+    def test_initialization_bakes_and_freezes(self):
+        import sys
+        import types
+        from types import SimpleNamespace
+        from unittest import mock
+        from nerf.uv_refinement import initialize_uv_joint
+        vertices, faces, _, _, _, _ = self.fixture()
+        fake_dr = types.ModuleType('nvdiffrast.torch')
+        def rasterize(ctx, clip, faces, shape):
+            rast = torch.zeros((1, *shape, 4)); rast[:, 1:-1, 1:-1, 3] = 1
+            return rast, None
+        fake_dr.rasterize = rasterize
+        fake_dr.interpolate = lambda vertices, rast, faces: (torch.zeros((1, *rast.shape[1:3], 3)), None)
+        fake_package = types.ModuleType('nvdiffrast'); fake_package.torch = fake_dr
+        model = SimpleNamespace(bound=1, v_cumsum=np.array([0, 4]), f_cumsum=np.array([0, 2]),
+            vertices=torch.tensor(vertices), vertices_offsets=torch.nn.Parameter(torch.zeros(4, 3)),
+            triangles=torch.tensor(faces, dtype=torch.int32), glctx=None,
+            encoder_color=torch.nn.Linear(1, 1), color_net=torch.nn.Linear(1, 1), specular_net=torch.nn.Linear(1, 1),
+            geo_feat=lambda x: torch.cat((torch.full_like(x, .7), torch.zeros_like(x)), -1))
+        with mock.patch.dict(sys.modules, {'nvdiffrast': fake_package, 'nvdiffrast.torch': fake_dr}), \
+             mock.patch('nerf.uv_refinement.unwrap_initial_uv', return_value=(vertices[:, :2], faces, np.arange(4))):
+            info = initialize_uv_joint(model, 4)
+        self.assertEqual(info['valid_texels'], 4)
+        self.assertTrue(model.uv_joint_enabled)
+        torch.testing.assert_close(model.uv_appearance.base_logits.sigmoid(), torch.full((1, 3, 4, 4), .7))
+        self.assertTrue(all(not p.requires_grad for p in model.encoder_color.parameters()))
+        self.assertTrue(all(not p.requires_grad for p in model.color_net.parameters()))
+        self.assertTrue(all(not p.requires_grad for p in model.specular_net.parameters()))
+
     def test_uv_checkpoint_validation_and_roundtrip(self):
         import io
         from types import SimpleNamespace
