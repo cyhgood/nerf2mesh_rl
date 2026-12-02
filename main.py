@@ -146,7 +146,7 @@ if __name__ == '__main__':
     parser.add_argument('--refine_texture_observation', choices=['sobel', 'fft'], default='sobel')
     parser.add_argument('--refine_fft_detail', action='store_true',
                         help='add signed local UV detail recovery error to joint UV FFT PPO observations')
-    parser.add_argument('--refine_fft_detail_window', choices=('same_face', 'adjacent', 'paired'), default='same_face',
+    parser.add_argument('--refine_fft_detail_window', choices=('same_face', 'adjacent', 'paired', 'paired_capacity'), default='same_face',
                         help='detail window acceptance rule; requires --refine_fft_detail for training')
     parser.add_argument('--refine_fft_cutoff', type=float, default=.08)
     parser.add_argument('--refine_policy', choices=['mlp', 'gnn'], default='mlp', help='multi-round shared policy architecture')

@@ -365,3 +365,28 @@ accepted pairs. Rejection counts can overlap. A pair may contribute once
 for each direction, with different center-face assignments. At image borders,
 in-bounds pairs still contribute. Folds or self-occlusion between neighboring
 faces may pass the adjacency check because this mode uses no depth test.
+
+#### UV texture capacity
+
+Use the same fresh-run command with
+`--refine_fft_detail --refine_fft_detail_window paired_capacity`. This
+version retains target FFT and paired detail and adds five graph inputs.
+Start a new actor and critic from the shared UV bootstrap. A capacity-mode
+trajectory requires the same flag on resume. Fixed UV evaluation detects
+the mode from the actor checkpoint. Older graph and policy versions keep
+their own inputs.
+
+The raw values in `uv_capacity_raw` are unsigned UV area, estimated texel
+area, mean visible screen pixels per selection view (including unseen
+views), and screen pixels per estimated texel area. The first two use
+the three UV corner indices of each geometry face and the atlas width
+and height. Estimated area is continuous and can include overlap between
+charts; it is not a count of covered texels. The ratio denominator is
+at least 1e-6. Graph inputs use log1p of the last three values clipped
+at 16, plus atlas and screen missing flags. `uv_capacity_valid` stores
+validity for atlas, screen and ratio. A degenerate UV triangle retains its
+raw zero area and has invalid estimated capacity. Nonfinite and out-of-range
+UVs are invalid. Unseen faces can have intrinsic atlas area, with missing
+screen and ratio values. Round reports count valid candidates. Capacity
+mode checks parent/child UV area conservation before each split transaction
+commits (relative tolerance 1e-6 and absolute tolerance 1e-7 in UV area).

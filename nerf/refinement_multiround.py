@@ -1063,7 +1063,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                 from nerf.refinement_graph import add_texture_features
                 if fft_mode:
                     from nerf.refinement_fft import add_fft_features
-                    add_fft_features(graph, selection, fft_cutoff, detail=fft_detail, detail_window=detail_window)
+                    add_fft_features(graph, selection, fft_cutoff, detail=fft_detail, detail_window=detail_window, model=model)
                 else:
                     add_texture_features(graph, selection)
                 graph_state = policy_graph_state(graph)
@@ -1087,11 +1087,13 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                      if action_mode == 'categorical' else
                      SequentialFaceDecisions(policy, visible, features, opt.refine_face_budget, generator=generator, graph=graph_state))
         if getattr(opt, 'stage1_uv_joint', False):
+            from nerf.refinement_fft import CAPACITY_WINDOW
             from nerf.uv_refinement import refine_uv_transaction
             candidate_mask = np.zeros(count, dtype=bool)
             candidate_mask[visible] = True
             refine_uv_transaction(model, trainer.optimizer, candidate_mask, candidate_order=visible,
-                                  max_added_faces=opt.refine_face_budget, decision_fn=decisions)
+                                  max_added_faces=opt.refine_face_budget, decision_fn=decisions,
+                                  validate_area=detail_window == CAPACITY_WINDOW)
         else:
             model.refine_and_decimate(export_mesh=False, candidate_order=visible,
                                       max_added_faces=opt.refine_face_budget, decision_fn=decisions)
@@ -1131,7 +1133,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             if policy_type == 'gnn':
                 if fft_mode:
                     from nerf.refinement_fft import add_fft_features
-                    add_fft_features(updated_graph, updated_selection, fft_cutoff, detail=fft_detail, detail_window=detail_window)
+                    add_fft_features(updated_graph, updated_selection, fft_cutoff, detail=fft_detail, detail_window=detail_window, model=model)
                 else:
                     add_texture_features(updated_graph, updated_selection)
             updated_graph['metadata']['policy'] = 'shared ' + policy_type + ' policy'

@@ -32,6 +32,18 @@ class UVRefinementTest(unittest.TestCase):
             np.testing.assert_allclose(perm_uv[perm_faces[j]], out_uv[out_faces[i]])
         shared_faces = np.array([[0, 1, 2], [0, 2, 5]])
         shared_uv, shared_index = remap_split_uv(faces, uvs, shared_faces, new_f, parents, event)
+        from nerf.uv_refinement import validate_uv_area_partition, uv_triangle_areas
+        validate_uv_area_partition(uvs, uv_faces, out_uv, out_faces, parents)
+        validate_uv_area_partition(uvs, shared_faces, shared_uv, shared_index, parents)
+        degenerate = uvs.copy()
+        degenerate[:3] = [[0, 0], [.25, .25], [.5, .5]]
+        deg_uv, deg_faces = remap_split_uv(faces, degenerate, uv_faces, new_f, parents, event)
+        validate_uv_area_partition(degenerate, uv_faces, deg_uv, deg_faces, parents)
+        self.assertTrue((uv_triangle_areas(deg_uv, deg_faces)[parents == 0] == 0).all())
+        bad = out_uv.copy()
+        bad[6] = [0, 1]
+        with self.assertRaisesRegex(ValueError, 'sum to parent'):
+            validate_uv_area_partition(uvs, uv_faces, bad, out_faces, parents)
         self.assertEqual(len(shared_uv), 7)
         self.assertIn(6, set(shared_index[:2].ravel()) & set(shared_index[2:].ravel()))
 

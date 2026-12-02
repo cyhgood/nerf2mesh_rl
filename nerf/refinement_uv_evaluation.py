@@ -9,7 +9,7 @@ import torch
 
 from nerf.refinement_candidates import CategoricalFaceDecisions, remap_vertex_ema, visibility_counts
 from nerf.refinement_experiment import _train_branch
-from nerf.refinement_fft import add_fft_features
+from nerf.refinement_fft import CAPACITY_WINDOW, add_fft_features
 from nerf.refinement_gnn import RankedFFTFacePolicy, policy_graph_state
 from nerf.refinement_graph import build_face_graph
 from nerf.refinement_multibranch import _save_json, full_frame_metrics, load_trajectory_policy
@@ -80,10 +80,14 @@ def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
         graph, ids, features, _ = build_face_graph(
             vertices, triangles, sums, pixels, counts, len(views), vertex_state['ema'], vertex_state['seen'],
             budget, budget, settings['fraction'], settings['min_area'], settings['self_loops'])
-        add_fft_features(graph, observations, policy.fft_cutoff, detail=policy.fft_detail, detail_window=policy.detail_window)
+        add_fft_features(graph, observations, policy.fft_cutoff, detail=policy.fft_detail, detail_window=policy.detail_window, model=model)
         decisions = CategoricalFaceDecisions(policy, ids, features, budget, policy_graph_state(graph),
                                              deterministic=True, allow_stop=policy.allow_stop)
-        return ids, decisions, graph['metadata']['candidate_info'].get('detail')
+        info = graph['metadata']['candidate_info']
+        detail = info.get('detail')
+        if 'uv_capacity' in info:
+            detail = dict(detail, uv_capacity=info['uv_capacity'])
+        return ids, decisions, detail
     areas = _areas(vertices, triangles)
     ids = np.flatnonzero((pixels > 0) & np.isfinite(sums) & np.isfinite(areas) & (areas > settings['min_area']))
     if method == 'high_error':
@@ -91,7 +95,7 @@ def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
     return rng.permutation(ids), None, None
 
 
-def _refine(trainer, order, decisions, budget, vertex_state):
+def _refine(trainer, order, decisions, budget, vertex_state, validate_area=False):
     model = trainer.model
     if not len(order):
         return 0, 0, None
@@ -103,7 +107,7 @@ def _refine(trainer, order, decisions, budget, vertex_state):
     candidates = np.zeros(len(model.triangles), dtype=bool)
     candidates[order] = True
     result = refine_uv_transaction(model, optimizer, candidates, candidate_order=order,
-                                   max_added_faces=budget, decision_fn=decisions)
+                                   max_added_faces=budget, decision_fn=decisions, validate_area=validate_area)
     live = {id(p) for group in optimizer.param_groups for p in group['params']}
     if (_state_hash(trainer.lr_scheduler.state_dict()) != scheduler_hash or
             any(id(p) not in live or optimizer.state.get(p) is not state for p, state in untouched)):
@@ -185,7 +189,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
             actual, considered, migration, detail = 0, 0, None, None
             if method != 'no_refine':
                 order, decisions, detail = _select(trainer, train_data, selection, method, policy, vertex_state, budget, rng)
-                actual, considered, migration = _refine(trainer, order, decisions, budget, vertex_state)
+                actual, considered, migration = _refine(trainer, order, decisions, budget, vertex_state,
+                                                          validate_area=policy.detail_window == CAPACITY_WINDOW)
             before_offsets = model.vertices_offsets.detach().clone()
             current_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
             scheduler_epoch = scheduler.last_epoch

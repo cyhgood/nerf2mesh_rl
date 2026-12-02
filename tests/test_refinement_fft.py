@@ -131,6 +131,27 @@ class FFTTests(unittest.TestCase):
         self.assertEqual(stats['face_pair_on_otherwise_valid'], 4)
         self.assertEqual(stats['valid_centers_without_pairs'], 3)
 
+    def test_uv_capacity_uses_corner_indices_and_all_view_mean(self):
+        from types import SimpleNamespace
+        from nerf.refinement_fft import add_uv_capacity
+        model = SimpleNamespace(uv_joint_enabled=True,
+            uv_vertices=torch.tensor([[0., 0.], [1., 0.], [0., 1.], [.5, 0.], [0., .5], [2., 0.]]),
+            uv_faces=torch.tensor([[0, 1, 2], [0, 3, 4], [0, 1, 3], [0, 5, 2]]),
+            uv_appearance=SimpleNamespace(base_logits=torch.zeros(1, 3, 8, 4)))
+        graph = {'node_to_face': np.array([3, 0, 2, 1]), 'face_to_node': np.array([1, 3, 2, 0]),
+                 'node_features': np.zeros((4, 16)), 'metadata': {'node_feature_names': [], 'candidate_info': {}},
+                 'candidate_mask': np.ones(4, dtype=bool)}
+        observations = [(np.array([0, 0, 2, -1]), np.ones(4)), (np.array([2, 3, -1, -1]), np.ones(4))]
+        add_uv_capacity(graph, observations, model)
+        np.testing.assert_allclose(graph['uv_capacity_raw'][:, 0], [np.nan, .5, 0., .125])
+        np.testing.assert_allclose(graph['uv_capacity_raw'][:, 1], [np.nan, 16., np.nan, 4.])
+        np.testing.assert_allclose(graph['uv_capacity_raw'][:, 2], [.5, 1., 1., np.nan])
+        np.testing.assert_allclose(graph['uv_capacity_raw'][:, 3], [np.nan, 1/16, np.nan, np.nan])
+        np.testing.assert_array_equal(graph['uv_capacity_valid'],
+                                      [[False, True, False], [True, True, True],
+                                       [False, True, False], [True, False, False]])
+        self.assertTrue(np.isfinite(graph['node_features']).all())
+
     def test_detail_aggregation_preserves_fft_and_marks_missing(self):
         vertices = np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])
         faces = np.array([[0, 1, 2], [0, 2, 3]])

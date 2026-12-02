@@ -272,7 +272,8 @@ class FFTFaceValueGNN(FaceValueGNN):
         self.fft_detail = detail
         self.detail_window = detail_window
         if detail:
-            self.node_encoder = nn.Linear(15, 32)
+            from nerf.refinement_gnn import fft_detail_width
+            self.node_encoder = nn.Linear(fft_detail_width(detail_window) - 1, 32)
 
     def encode(self, graph):
         from nerf.refinement_gnn import SparseFacePolicy, validate_fft_graph

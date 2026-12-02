@@ -221,7 +221,7 @@ class UVPPOTest(unittest.TestCase):
     def test_short_uv_evaluation_restores_and_continues_each_branch(self):
         from nerf.refinement_experiment import _train_branch
         from nerf.refinement_fft_evaluation import prepare_options
-        from nerf.refinement_fft import FFT_PAIRED_FEATURE_VERSION, FFT_PAIRED_POLICY_VERSION, FFT_REWARD_VERSION
+        from nerf.refinement_fft import FFT_CAPACITY_FEATURE_VERSION, FFT_CAPACITY_POLICY_VERSION, FFT_REWARD_VERSION
         from nerf.refinement_gnn import RankedFFTFacePolicy
         from nerf.refinement_candidates import FEATURE_VERSION
         from nerf.refinement_rl import file_sha256
@@ -262,13 +262,13 @@ class UVPPOTest(unittest.TestCase):
                              stage0_sha256=file_sha256(stage0), initial_mesh_sha256=file_sha256(mesh))
             torch.save(bootstrap, bootstrap_path)
             config = dict(checkpoint_sha256=file_sha256(bootstrap_path), mesh=mesh, mesh_sha256=file_sha256(mesh),
-                          policy_architecture=FFT_PAIRED_POLICY_VERSION, policy_type='gnn', feature_version=FEATURE_VERSION,
-                          texture_feature_version=FFT_PAIRED_FEATURE_VERSION, reward_version=FFT_REWARD_VERSION,
-                          action_mode='categorical', fft_config={'cutoff': .08, 'detail_window': 'paired'}, ppo={'epochs': 1},
+                          policy_architecture=FFT_CAPACITY_POLICY_VERSION, policy_type='gnn', feature_version=FEATURE_VERSION,
+                          texture_feature_version=FFT_CAPACITY_FEATURE_VERSION, reward_version=FFT_REWARD_VERSION,
+                          action_mode='categorical', fft_config={'cutoff': .08, 'detail_window': 'paired_capacity'}, ppo={'epochs': 1},
                           policy_objective='categorical_ppo_face_lineage_v1',
                           uv_joint={'version': bootstrap['uv_state']['version'], 'atlas_size': 4},
                           selection_views=[0], evaluation_views=[1], weights=[1., 1., 0., 0.], seed=42)
-            trajectory = dict(config=config, completed=True, policy=RankedFFTFacePolicy(detail=True, detail_window='paired').state_dict(),
+            trajectory = dict(config=config, completed=True, policy=RankedFFTFacePolicy(detail=True, detail_window='paired_capacity').state_dict(),
                               uv_state=bootstrap['uv_state'], model=bootstrap['model'],
                               vertices=bootstrap['stage1_topology']['vertices'],
                               triangles=bootstrap['stage1_topology']['triangles'])
@@ -291,7 +291,7 @@ class UVPPOTest(unittest.TestCase):
             report = run_uv_comparison(obj, dataset, dataset, checkpoint)
             self.assertTrue(report['policy_unchanged'])
             self.assertTrue(report['fft_detail_observation'])
-            self.assertEqual(report['fft_detail_window'], 'paired')
+            self.assertEqual(report['fft_detail_window'], 'paired_capacity')
             self.assertIn('pair_counts', report['branches']['fft_ppo']['rounds'][0]['detail_observation'])
             schedule = sum(report['training_indices'], [])
             self.assertEqual(training_indices, schedule * 4)
@@ -420,6 +420,19 @@ class UVPPOTest(unittest.TestCase):
             paired_final = torch.load(continuation / 'trajectory.pt', map_location='cpu')
             self.assertTrue(paired_final['completed'])
             self.assertTrue(paired_final['ppo_history'][0]['epochs'])
+
+            capacity_dir = Path(root) / 'capacity'
+            capacity_dir.mkdir()
+            run_ppo_bootstrap(make(capacity_dir, ckpt, window='paired_capacity', rounds=2), data, data)
+            capacity = torch.load(capacity_dir / 'trajectory.pt', map_location='cpu')
+            self.assertTrue(capacity['completed'])
+            self.assertTrue(capacity['ppo_history'][0]['epochs'])
+            for transition in capacity['transitions']:
+                graph = transition['policy_graph']
+                self.assertEqual(graph['node_features'].shape[1], 21)
+                self.assertTrue(graph['uv_capacity_valid'].any())
+                np.testing.assert_array_equal(graph['node_to_face'][graph['face_to_node'][transition['visible']]],
+                                              transition['visible'])
 
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:

@@ -248,7 +248,7 @@ def shade_uv_fragments(appearance, uv_vertices, uv_faces, rast, directions, inte
 
 
 def refine_uv_transaction(model, optimizer, candidates, candidate_order=None,
-                          max_added_faces=None, decision_fn=None):
+                          max_added_faces=None, decision_fn=None, *, validate_area=False):
     """Stage local geometry and UV updates, then commit Adam parameter swap.
 
     Only the one-cascade bounded-mesh path is implemented. Geometry is built
@@ -283,6 +283,8 @@ def refine_uv_transaction(model, optimizer, candidates, candidate_order=None,
         max_added_faces=max_added_faces, decision_fn=decision_fn)
     mapping = validate_split_vertex_mapping(old_vertices, new_vertices, event)
     new_uv, new_uv_faces = remap_split_uv(old_faces, old_uv, old_uv_faces, new_faces, parents, event)
+    if validate_area:
+        validate_uv_area_partition(old_uv, old_uv_faces, new_uv, new_uv_faces, parents)
     device = model.vertices.device
     new_param = torch.nn.Parameter(torch.zeros((len(new_vertices), 3), dtype=old_param.dtype, device=old_param.device))
     state_before = optimizer.state.get(old_param)
@@ -469,3 +471,18 @@ def restore_uv_bootstrap(trainer, checkpoint, resolution):
     validate_uv_optimizer(trainer.optimizer, model)
     trainer.scaler.load_state_dict(copy.deepcopy(checkpoint['scaler']))
     trainer.global_step = int(checkpoint['global_step'])
+
+
+def uv_triangle_areas(uv_vertices, uv_faces):
+    """Unsigned UV areas in normalized atlas coordinates, indexed by geometry face."""
+    corners = np.asarray(uv_vertices, dtype=np.float64)[uv_faces]
+    a, b = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    return .5 * np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+
+
+def validate_uv_area_partition(old_vertices, old_faces, new_vertices, new_faces, parents):
+    original = uv_triangle_areas(old_vertices, old_faces)
+    children = uv_triangle_areas(new_vertices, new_faces)
+    total = np.bincount(parents, weights=children, minlength=len(original))
+    if not np.allclose(original, total, rtol=1e-6, atol=1e-7):
+        raise ValueError('UV child areas do not sum to parent areas')

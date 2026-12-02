@@ -18,7 +18,8 @@ def policy_graph_state(graph):
     """Copy the sampling graph into the trajectory; paths to NPZs are not required."""
     state = {key: np.asarray(graph[key]).copy() for key in GRAPH_KEYS}
     for key in ('texture_raw', 'texture_valid', 'texture_pixel_count',
-                'detail_raw', 'detail_valid', 'detail_pixel_count', 'detail_pair_count'):
+                'detail_raw', 'detail_valid', 'detail_pixel_count', 'detail_pair_count', 'uv_capacity_raw', 'uv_capacity_valid',
+                'uv_capacity_visible_pixels', 'uv_capacity_visible_views'):
         if key in graph:
             state[key] = np.asarray(graph[key]).copy()
     state['edge_length_scale'] = float(np.sqrt(graph['metadata']['candidate_info']['normalization_scales'][0]))
@@ -100,16 +101,22 @@ class RankedFFTFacePolicy(RankedTextureFacePolicy):
         self.fft_detail = detail
         self.detail_window = detail_window
         if detail:
-            self.node_encoder = nn.Linear(15, 32)
+            self.node_encoder = nn.Linear(fft_detail_width(detail_window) - 1, 32)
 
     def encode(self, graph):
         validate_fft_graph(graph, self.fft_detail, self.detail_window)
         return SparseFacePolicy.encode(self, graph)
 
 
+def fft_detail_width(window):
+    from nerf.refinement_fft import CAPACITY_WINDOW
+
+    return 21 if window == CAPACITY_WINDOW else 16
+
+
 def validate_fft_graph(graph, detail, detail_window='same_face'):
     from nerf.refinement_fft import FFT_FEATURE_VERSION, detail_versions
 
-    version, width = (detail_versions(detail_window)[0], 16) if detail else (FFT_FEATURE_VERSION, 13)
+    version, width = (detail_versions(detail_window)[0], fft_detail_width(detail_window)) if detail else (FFT_FEATURE_VERSION, 13)
     if graph.get('texture_feature_version') != version or graph['node_features'].shape[1] != width:
         raise ValueError('FFT GNN requires matching graph feature version and width: ' + version)

@@ -45,15 +45,32 @@ PAIRED_DETAIL_DEFINITION = (
     'mean over valid centers per raster face across views; no gradient backpropagation')
 
 
+FFT_CAPACITY_FEATURE_VERSION = 'face_target_fft_uv_detail_capacity_v4'
+FFT_CAPACITY_POLICY_VERSION = 'face_gnn_fft_uv_detail_capacity_categorical_v4'
+FFT_CAPACITY_CRITIC_VERSION = 'fft_uv_detail_capacity_face_value_gnn_budget_v4'
+CAPACITY_WINDOW = 'paired_capacity'
+CAPACITY_DEFINITION = (
+    'unsigned area from per-face UV corners times atlas width times height estimates texel area; '
+    'screen coverage is the mean visible raster pixel count across all selection views including zeros; '
+    'ratio is mean screen pixels / max(estimated texel area, 1e-6); '
+    'each channel uses log1p clipped at 16; missing atlas and screen values have separate flags'
+)
+
+
+def is_paired_window(window):
+    return window in ('paired', CAPACITY_WINDOW)
+
+
 FFT_CHECKPOINT_FEATURES = {
     FFT_POLICY_VERSION: FFT_FEATURE_VERSION,
     FFT_DETAIL_POLICY_VERSION: FFT_DETAIL_FEATURE_VERSION,
     FFT_ADJACENT_POLICY_VERSION: FFT_ADJACENT_FEATURE_VERSION,
     FFT_PAIRED_POLICY_VERSION: FFT_PAIRED_FEATURE_VERSION,
+    FFT_CAPACITY_POLICY_VERSION: FFT_CAPACITY_FEATURE_VERSION,
 }
 FFT_DETAIL_WINDOWS = {
     FFT_DETAIL_POLICY_VERSION: 'same_face', FFT_ADJACENT_POLICY_VERSION: 'adjacent',
-    FFT_PAIRED_POLICY_VERSION: 'paired',
+    FFT_PAIRED_POLICY_VERSION: 'paired', FFT_CAPACITY_POLICY_VERSION: CAPACITY_WINDOW,
 }
 
 
@@ -65,6 +82,9 @@ def detail_versions(window):
                 FFT_ADJACENT_CRITIC_VERSION, ADJACENT_DETAIL_DEFINITION)
     if window == 'paired':
         return FFT_PAIRED_FEATURE_VERSION, FFT_PAIRED_POLICY_VERSION, FFT_PAIRED_CRITIC_VERSION, PAIRED_DETAIL_DEFINITION
+    if window == CAPACITY_WINDOW:
+        return (FFT_CAPACITY_FEATURE_VERSION, FFT_CAPACITY_POLICY_VERSION, FFT_CAPACITY_CRITIC_VERSION,
+                PAIRED_DETAIL_DEFINITION + '; ' + CAPACITY_DEFINITION)
     raise ValueError('Unknown detail window mode: ' + window)
 
 
@@ -107,7 +127,7 @@ def target_fft(rgb, alpha, cutoff=.08):
     return normalized.numpy(), _full_stencil(valid).numpy()
 
 
-def add_fft_features(graph, observations, cutoff, detail=False, detail_window='same_face'):
+def add_fft_features(graph, observations, cutoff, detail=False, detail_window='same_face', *, model=None):
     faces_count = len(graph['face_to_node'])
     sums = np.zeros(faces_count, np.float64); counts = np.zeros(faces_count, np.int64)
     view_counts = np.zeros(faces_count, np.int64)
@@ -141,6 +161,8 @@ def add_fft_features(graph, observations, cutoff, detail=False, detail_window='s
     graph['metadata']['node_feature_names'] += ['fft_strength_log', 'fft_pixel_count_log', 'fft_missing']
     if detail:
         add_detail_features(graph, observations, detail_window)
+    if detail_window == CAPACITY_WINDOW:
+        add_uv_capacity(graph, observations, model)
     return graph
 
 
@@ -205,7 +227,7 @@ def detail_observation(prediction, target, alpha, opacity, faces, *, neighbors=N
     covered = (opacity >= .999) & (faces >= 0)
     if neighbors is not None:
         covered &= faces < len(neighbors)
-    if window == 'paired':
+    if is_paired_window(window):
         if neighbors is None:
             raise ValueError('Paired detail requires geometry adjacency')
         return _paired_detail(prediction, target, faces, neighbors, finite, foreground, covered)
@@ -255,7 +277,7 @@ def detail_observation(prediction, target, alpha, opacity, faces, *, neighbors=N
 def add_detail_features(graph, observations, window='same_face'):
     sums = np.zeros(len(graph['face_to_node']), np.float64)
     counts = np.zeros(len(sums), np.int64)
-    pairs = np.zeros(len(sums), np.int64) if window == 'paired' else None
+    pairs = np.zeros(len(sums), np.int64) if is_paired_window(window) else None
     for obs in observations:
         faces, error, valid = np.asarray(obs[0]), np.asarray(obs[7]), np.asarray(obs[8], bool)
         if faces.shape != error.shape or faces.shape != valid.shape:
@@ -308,3 +330,51 @@ def add_detail_features(graph, observations, window='same_face'):
         detail['valid_pairs'] = int(pairs[ids].sum())
         detail['pair_counts'] = detail.pop('window_counts')
         detail['pair_filter_counts_overlap'] = detail.pop('window_filter_counts_overlap')
+
+
+def add_uv_capacity(graph, observations, model):
+    from nerf.refinement_candidates import visibility_counts
+    from nerf.uv_refinement import uv_triangle_areas
+
+    if model is None or not model.uv_joint_enabled or not observations:
+        raise ValueError('UV capacity requires a joint UV model and training-view observations')
+    uv = model.uv_vertices.detach().cpu().numpy()
+    faces = model.uv_faces.detach().cpu().numpy()
+    ids = graph['node_to_face']
+    if faces.shape != (len(graph['face_to_node']), 3):
+        raise ValueError('UV corner indices must align with the geometry faces')
+    indices = faces[ids]
+    valid_indices = ((indices >= 0) & (indices < len(uv))).all(axis=1)
+    areas = np.full(len(ids), np.nan)
+    atlas_valid = np.zeros(len(ids), dtype=bool)
+    rows = np.flatnonzero(valid_indices)
+    corners = uv[indices[rows]]
+    in_bounds = (np.isfinite(corners) & (corners >= 0) & (corners <= 1)).all(axis=(1, 2))
+    rows = rows[in_bounds]
+    areas[rows] = uv_triangle_areas(uv, indices[rows])
+    atlas_valid[rows] = areas[rows] > 0
+    height, width = model.uv_appearance.base_logits.shape[-2:]
+    texel_area = np.where(atlas_valid, areas * (width * height), np.nan)
+    _, pixels, view_counts = visibility_counts(observations, len(faces))
+    screen_valid = pixels[ids] > 0
+    screen = np.where(screen_valid, pixels[ids] / len(observations), np.nan)
+    ratio_valid = atlas_valid & screen_valid
+    ratio = np.divide(screen, np.maximum(texel_area, 1e-6),
+                      out=np.full(len(ids), np.nan), where=ratio_valid)
+    raw = np.column_stack((areas, texel_area, screen, ratio))
+    normalized = np.minimum(np.log1p(np.nan_to_num(raw[:, 1:], nan=0.)), 16.)
+    graph['node_features'] = np.column_stack(
+        (graph['node_features'], normalized, ~atlas_valid, ~screen_valid)).astype(np.float32)
+    graph.update(uv_capacity_raw=raw, uv_capacity_valid=np.column_stack((atlas_valid, screen_valid, ratio_valid)),
+                 uv_capacity_visible_pixels=pixels[ids], uv_capacity_visible_views=view_counts[ids])
+    metadata = graph['metadata']
+    metadata['node_feature_names'] += ['uv_texel_area_log', 'screen_pixels_mean_log', 'screen_per_texel_area_log',
+                                       'uv_capacity_missing', 'uv_screen_missing']
+    candidates = graph['candidate_mask']
+    metadata['candidate_info']['uv_capacity'] = {
+        'definition': CAPACITY_DEFINITION, 'atlas_width': width, 'atlas_height': height,
+        'selection_views': len(observations), 'candidate_faces': int(candidates.sum()),
+        'valid_atlas_candidates': int((candidates & atlas_valid).sum()),
+        'visible_candidates': int((candidates & screen_valid).sum()),
+        'valid_ratio_candidates': int((candidates & ratio_valid).sum()),
+    }
