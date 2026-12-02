@@ -390,3 +390,36 @@ UVs are invalid. Unseen faces can have intrinsic atlas area, with missing
 screen and ratio values. Round reports count valid candidates. Capacity
 mode checks parent/child UV area conservation before each split transaction
 commits (relative tolerance 1e-6 and absolute tolerance 1e-7 in UV area).
+
+#### Multi-episode PPO
+
+For the short multi-episode experiment, use the capacity-mode command with a
+new output directory and these settings:
+
+```bash
+--refine_fft_detail --refine_fft_detail_window paired_capacity
+--refine_multiround_rounds 3 --refine_multiround_horizon 3 --refine_experiment_steps 10
+--refine_ppo_episodes_per_update 2 --refine_ppo_episode_updates 1
+```
+
+Pass the originating UV bootstrap as `--refine_multiround_resume` on the
+first invocation. To resume, replace that argument with the run's
+`episodes.pt` and keep its output directory and remaining arguments.
+Multi-episode mode requires the capacity architecture, one explicit bootstrap,
+equal round and horizon settings, and a fixed update count for restart.
+Single-trajectory training remains the default. Resume is at saved round
+boundaries. A partial round is replayed. The checkpoint verifies provenance
+hashes and stores active mesh/atlas and optimizer states, pending episodes,
+actor, critic, policy optimizer and random states. Keep the original bootstrap,
+Stage 0, mesh and dataset accessible.
+
+Each episode resets the mesh and its optimizer from the same bootstrap, uses
+a separate seed spaced by horizon+1, and keeps its own per-round training
+indices, face IDs, parent maps, old action probabilities, and graph. A
+`batch_*.pt` archive groups these records by episode. The shared policy
+and critic stay fixed during collection. The runner computes lineage returns
+within each episode, then normalizes valid advantages across the joint PPO
+batch and retains per-graph critic targets. Each update runs the configured
+`--refine_ppo_epochs`. Validation observations are recorded separately from
+policy observations and rewards. Multi-episode checkpoint format is distinct
+from the single-trajectory format used for fixed-policy short evaluation.

@@ -434,6 +434,56 @@ class UVPPOTest(unittest.TestCase):
                 np.testing.assert_array_equal(graph['node_to_face'][graph['face_to_node'][transition['visible']]],
                                               transition['visible'])
 
+            from nerf import refinement_uv_episodes
+            def campaign(directory, source):
+                obj = make(directory, source, window='paired_capacity', rounds=3)
+                obj.opt.refine_multiround_horizon = 3
+                obj.opt.refine_experiment_steps = 10
+                obj.opt.refine_ppo_episodes_per_update = 2
+                return obj
+
+            continuous_dir = Path(root) / 'episodes_continuous'
+            interrupted_dir = Path(root) / 'episodes_interrupted'
+            continuous = run_ppo_bootstrap(campaign(continuous_dir, ckpt), data, data)
+            self.assertEqual(len(continuous['updates']), 1)
+            self.assertTrue(continuous['updates'][0]['epochs'])
+            self.assertGreater(continuous['updates'][0]['batch']['valid_actor_samples'], 0)
+            self.assertGreater(continuous['updates'][0]['batch']['valid_critic_samples'], 0)
+            self.assertAlmostEqual(continuous['updates'][0]['batch']['normalized_advantage_distribution']['mean'], 0.)
+            original_save = refinement_uv_episodes._save
+
+            def stop_in_second_episode(destination, progress):
+                original_save(destination, progress)
+                if (destination.endswith('episodes.pt') and progress['next_episode'] == 2 and
+                        progress['active'] is not None):
+                    raise RuntimeError('simulated interruption')
+
+            with mock.patch.object(refinement_uv_episodes, '_save', side_effect=stop_in_second_episode):
+                with self.assertRaisesRegex(RuntimeError, 'simulated interruption'):
+                    run_ppo_bootstrap(campaign(interrupted_dir, ckpt), data, data)
+            progress_path = interrupted_dir / 'episodes.pt'
+            interrupted = torch.load(progress_path, map_location='cpu')
+            self.assertEqual(len(interrupted['pending']), 1)
+            self.assertEqual(len(interrupted['active']['transitions']), 1)
+            self.assertEqual(interrupted['updates'], [])
+            resumed = run_ppo_bootstrap(campaign(interrupted_dir, progress_path), data, data)
+            for key in ('policy_state', 'last_generator_state'):
+                torch.testing.assert_close(continuous[key], resumed[key], atol=0, rtol=0)
+            self.assertEqual(continuous['updates'], resumed['updates'])
+            self.assertEqual(continuous['updates'][0]['episode_ids'], [1, 2])
+            archive = torch.load(interrupted_dir / 'batch_0001.pt', map_location='cpu')
+            self.assertEqual([item['bootstrap_sha256'] for item in archive['episodes']], [file_sha256(ckpt)] * 2)
+            self.assertNotEqual(*[item['seed'] for item in archive['episodes']])
+            for item in archive['episodes']:
+                self.assertEqual(item['selection_views'], [0])
+                self.assertEqual(item['evaluation_views'], [1])
+                self.assertEqual(item['training_seeds'], [item['seed'] + i for i in range(3)])
+                self.assertEqual([t['round'] for t in item['transitions']], [1, 2, 3])
+                self.assertEqual([len(t['training_indices']) for t in item['transitions']], [10] * 3)
+                self.assertEqual(item['transitions'][0]['faces_before'], 2)
+                self.assertEqual(item['final_global_step'], 30)
+                self.assertEqual(len(item['lineage_returns']), 3)
+
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:
             ckpt, mesh = os.path.join(root, 'bootstrap'), os.path.join(root, 'mesh')

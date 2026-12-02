@@ -458,7 +458,7 @@ def _configuration_differences(saved, requested, prefix=''):
             yield path
 
 
-def run_multiround(trainer, train_data, val_data, selection_views, evaluation_views):
+def run_multiround(trainer, train_data, val_data, selection_views, evaluation_views, *, episode=None):
     opt = trainer.opt
     horizon = getattr(opt, 'refine_multiround_horizon', 3)
     stop_after = getattr(opt, 'refine_stop_after_round', 0)
@@ -628,14 +628,17 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
                         'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff', 'refine_fft_detail',
-                        'refine_fft_detail_window',
+                        'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
+    if episode is not None:
+        config['episode_id'] = episode['id']
+    carried_policy = episode['policy'] if episode is not None else None
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource
         config['stage1_depth_source'] = Stage1DepthSource(opt.stage1_depth_manifest).describe()
     model = trainer.model
-    if audit and not opt.refine_multiround_resume:
+    if (audit or episode is not None) and not opt.refine_multiround_resume:
         # A mesh bootstrap has no PPO or RNG state. Establish the same streams
         # independently of what model construction or warmup consumed.
         random.seed(opt.seed)
@@ -655,7 +658,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             else:
                 critic = FaceValueGNN()
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
-        if init_path and not opt.refine_multiround_resume:
+        if init_path and not opt.refine_multiround_resume and carried_policy is None:
             from nerf.refinement_multibranch import load_trajectory_policy
             source = torch.load(init_path, map_location='cpu')
             source_config = source.get('config', {})
@@ -680,7 +683,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                 raise ValueError('FFT actor initialization observation version or cutoff mismatch')
             policy.load_state_dict(initial.state_dict(), strict=True)
         critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
-        if critic_init_path and not opt.refine_multiround_resume:
+        if critic_init_path and not opt.refine_multiround_resume and carried_policy is None:
             critic_source = torch.load(critic_init_path, map_location='cpu')
             if ('ppo_critic' not in critic_source or 'ppo' not in critic_source.get('config', {})):
                 raise ValueError('PPO critic initialization requires a PPO trajectory containing critic weights')
@@ -696,6 +699,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             except RuntimeError as error:
                 raise ValueError('PPO critic source has an incompatible architecture') from error
     optimizer = torch.optim.Adam(list(policy.parameters()) + (list(critic.parameters()) if critic is not None else []), lr=opt.refine_rl_lr)
+    if carried_policy is not None and not opt.refine_multiround_resume:
+        policy.load_state_dict(carried_policy['policy'], strict=True)
+        if critic is not None:
+            critic.load_state_dict(carried_policy['ppo_critic'], strict=True)
+        optimizer.load_state_dict(copy.deepcopy(carried_policy['policy_optimizer']))
     generator = torch.Generator().manual_seed(opt.seed)
     transitions = []
     history = []
@@ -714,7 +722,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     ema_warmup = None
     reward_transition = {'mode': 'new_training', 'version': REWARD_VERSION, 'weights': weights}
     if opt.refine_multiround_resume:
-        saved = torch.load(opt.refine_multiround_resume, map_location='cpu')
+        saved = (episode['active'] if episode is not None else
+                 torch.load(opt.refine_multiround_resume, map_location='cpu'))
         old_config = dict(saved['config'])
         requested_config = dict(config)
         if fft_mode and 'categorical_candidate_order' not in old_config:
@@ -996,7 +1005,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         if audit and audit_name:
             with open(os.path.join(opt.refine_experiment_output, audit_name), 'xb') as file:
                 torch.save(state, file)
-        if trajectory:
+        if episode is not None:
+            episode['save'](state)
+        elif trajectory:
             _save(os.path.join(opt.refine_experiment_output, 'trajectory.pt'), state)
 
     if short_comparison and completed and len(history) == 8:
@@ -1196,6 +1207,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         if stop_after and global_round + 1 == stop_after:
             trainer.log('[INFO] controlled stop after round {}; PPO update remains pending'.format(stop_after))
             break
+
+    if episode is not None:
+        if len(transitions) != horizon:
+            raise RuntimeError('Multi-episode collection did not finish its horizon')
+        return policy, critic, optimizer
 
     if len(transitions) < horizon:
         for transition in transitions:

@@ -187,6 +187,10 @@ if __name__ == '__main__':
     parser.add_argument('--refine_ppo_entropy_coef', type=float, default=.01)
     parser.add_argument('--refine_ppo_init_actor', type=str, default='', help='categorical trajectory used only to initialize a new PPO actor')
     parser.add_argument('--refine_ppo_init_critic', type=str, default='', help='initialize only PPO critic weights from a PPO trajectory')
+    parser.add_argument('--refine_ppo_episodes_per_update', type=int, default=1,
+                        help='collect this many complete UV episodes before each PPO update')
+    parser.add_argument('--refine_ppo_episode_updates', type=int, default=1,
+                        help='number of multi-episode PPO update batches for this run')
     parser.add_argument('--refine_ppo_bootstrap_steps', type=int, default=0, help='optimize Stage 1 from Stage 0 and initial mesh before PPO collection')
     parser.add_argument('--refine_rank_stop', action='store_true', help='include a learned categorical stop action')
     parser.add_argument('--refine_min_face_area', type=float, default=1e-12, help='minimum valid triangle area')
@@ -287,6 +291,17 @@ if __name__ == '__main__':
                                opt.refine_ppo_bootstrap_steps < 1 or opt.stage1_short_compare or opt.ckpt != 'scratch' or
                                opt.stage1_uv_atlas_size < 2 or opt.refine_gradient_ema_warmup_steps != 0):
         parser.error('UV joint mode requires bounded single-cascade Stage 1 PPO bootstrap, local refinement, --ckpt scratch, no extra EMA warmup, atlas size >= 2')
+    if opt.refine_ppo_episodes_per_update < 1 or opt.refine_ppo_episode_updates < 1:
+        parser.error('PPO episode and update counts must be positive')
+    if opt.refine_ppo_episode_updates > 1 and opt.refine_ppo_episodes_per_update == 1:
+        parser.error('Multiple episode updates require --refine_ppo_episodes_per_update greater than one')
+    if opt.refine_ppo_episodes_per_update > 1 and (
+            not opt.stage1_uv_joint or not opt.refine_fft_detail or
+            opt.refine_fft_detail_window != 'paired_capacity' or not opt.refine_multiround_resume or
+            opt.refine_uv_resume_audit or opt.refine_stop_after_round or
+            opt.refine_multiround_rounds != opt.refine_multiround_horizon or opt.refine_uv_short_eval):
+        parser.error('Multi-episode PPO requires paired_capacity UV training, a bootstrap or episode checkpoint, '
+                     'and matching rounds and horizon without audit or controlled stop')
     if opt.refine_fft_detail_window != 'same_face' and not opt.refine_fft_detail:
         parser.error('Alternate --refine_fft_detail_window modes require --refine_fft_detail; evaluation follows the actor checkpoint')
     if opt.refine_fft_detail and (not opt.stage1_uv_joint or opt.refine_texture_observation != 'fft' or opt.refine_uv_short_eval):

@@ -98,6 +98,10 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
         raise ValueError('PPO bootstrap requires explicit unique train selection and validation evaluation views')
     if train_data.images is None or val_data.images is None:
         raise ValueError('PPO bootstrap requires ground-truth train and validation images')
+    if getattr(opt, 'refine_ppo_episodes_per_update', 1) > 1:
+        from nerf.refinement_uv_episodes import run_uv_episodes
+
+        return run_uv_episodes(trainer, train_data, val_data, list(selection), list(evaluation))
     output = os.path.abspath(opt.refine_experiment_output)
     if (getattr(opt, 'refine_ppo_init_actor', '') and
             os.path.realpath(opt.refine_ppo_init_actor) == os.path.realpath(os.path.join(output, 'trajectory.pt'))):
