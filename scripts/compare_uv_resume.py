@@ -136,6 +136,7 @@ def compare_runs(first, second, atol=1e-6, rtol=1e-5, expected_rounds=3):
             'exact_fields': 'integer, bool, strings, array dtype/shape, topology and RNG bytes; NaN matches NaN only',
             'paths': [os.path.abspath(first), os.path.abspath(second)], 'faces': [len(x['triangles']) for x in states],
             'global_steps': [x['global_step'] for x in states], 'ppo_updates': [len(x['ppo_history']) for x in states],
+            'valid_actor_samples': [x['ppo_history'][0].get('batch', {}).get('valid_actor_samples') for x in states],
             'trajectory_rounds': expected_rounds, 'groups': c.groups, 'failures': c.failures,
             'note': 'Floating CUDA values may differ within tolerance; discrete topology, sampled actions and RNG state must match exactly.'}
 
