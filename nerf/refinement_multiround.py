@@ -436,6 +436,10 @@ def _save(path, state):
 def run_multiround(trainer, train_data, val_data, selection_views, evaluation_views):
     opt = trainer.opt
     horizon = getattr(opt, 'refine_multiround_horizon', 3)
+    stop_after = getattr(opt, 'refine_stop_after_round', 0)
+    if stop_after and (not getattr(opt, 'stage1_uv_joint', False) or
+                       getattr(opt, 'refine_update_method', '') != 'ppo' or not 0 < stop_after < horizon):
+        raise ValueError('Controlled stop requires UV PPO and a round strictly before horizon')
     radius = getattr(opt, 'refine_silhouette_radius', 8.0)
     advantage_baseline = getattr(opt, 'refine_advantage_baseline', 'mean')
     advantage_scale = getattr(opt, 'refine_advantage_scale', 'std')
@@ -581,7 +585,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
                         'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff',
-                        'stage1_uv_joint', 'stage1_uv_atlas_size'}
+                        'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource
@@ -937,6 +941,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         else:
             ema_warmup = _warmup_vertex_ema(trainer, train_data, vertex_state, warmup_steps, ema_beta, opt.seed)
             ema_initialization = 'zero_initial_mesh_then_warmup' if warmup_steps else 'zero_initial_mesh'
+    if stop_after and len(history) + len(transitions) >= stop_after:
+        raise ValueError('Controlled stop round already reached; resume without the stop option')
     target_round = min(horizon, len(transitions) + opt.refine_multiround_rounds)
     for t in range(len(transitions), target_round):
         global_round = len(history) + t
@@ -1102,6 +1108,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                             'evaluation': evaluation})
         snapshot(False)
         trainer.log('[INFO] multi-round {}: {} -> {} faces'.format(t + 1, count, len(model.triangles)))
+        if stop_after and global_round + 1 == stop_after:
+            trainer.log('[INFO] controlled stop after round {}; PPO update remains pending'.format(stop_after))
+            break
 
     if len(transitions) < horizon:
         for transition in transitions:

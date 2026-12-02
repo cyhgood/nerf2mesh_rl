@@ -44,3 +44,23 @@ the full short Lego cycle and GPU resume must also be run locally before making
 claims about numerical results. Existing FFT policies have compatible input
 interfaces but were trained under a different RGB/geometry distribution and
 have not been validated as adapted to UV appearance.
+
+## Controlled stop and resume validation
+
+`--refine_stop_after_round N` is an opt-in UV PPO diagnostic. N must be
+positive and less than the PPO horizon. After the specified global round is
+optimized and its open `trajectory.pt` is atomically saved, the invocation
+returns normally without performing the horizon's PPO update. Resume from that
+trajectory with the same configuration and omit the stop flag. An attempt to
+stop again at an already-completed round is rejected.
+
+`scripts/compare_uv_resume.py` compares two completed, single-horizon UV PPO
+runs against their own bootstrap checkpoints. It checks source hashes,
+bootstrap and final model/geometry/UV/optimizer/scheduler/scaler, PPO actor,
+critic, optimizer, history, action trajectories, parent mappings and RNG states.
+Float arrays use explicit absolute/relative tolerances and report maximum
+absolute and relative error per group; discrete values and topology are exact.
+Input files must be trusted, because PyTorch checkpoint loading uses pickle.
+This diagnostic does not guarantee identical GPU execution: small rounding
+differences can alter discrete sampling or topology and are reported as a
+mismatch rather than hidden by a float tolerance.

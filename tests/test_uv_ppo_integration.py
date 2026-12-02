@@ -113,6 +113,54 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(a['mesh_scheduler']['last_epoch'], b['mesh_scheduler']['last_epoch'])
             self.assertEqual(a['mesh_scheduler']['last_epoch'], 6)
 
+    def test_controlled_stop_three_rounds_and_comparison(self):
+        from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
+        from scripts.compare_uv_resume import compare_runs
+        with tempfile.TemporaryDirectory() as root:
+            stage0, mesh = os.path.join(root, 'stage0'), os.path.join(root, 'mesh')
+            for path in (stage0, mesh):
+                with open(path, 'w') as f: f.write(path)
+            def make(output, resume='', stop=0):
+                obj = self.trainer(output, 'scratch', mesh, resume, rounds=3)
+                obj.opt.stage = 1; obj.opt.refine_mode = 'local'; obj.opt.bound = 1
+                obj.opt.ind_dim = 0; obj.opt.gui = False; obj.opt.refine_multiround = True
+                obj.opt.stage0_checkpoint = stage0; obj.opt.refine_ppo_bootstrap_steps = 2
+                obj.opt.refine_selection_views = [0]; obj.opt.refine_evaluation_views = [1]
+                obj.opt.refine_stop_after_round = stop; obj.opt.refine_multiround_horizon = 3
+                obj.opt.refine_ppo_baseline = 'critic'
+                obj.uv_joint_initialization = {'version': 'test'}
+                return obj
+            full_dir, part_dir = os.path.join(root, 'full'), os.path.join(root, 'part')
+            torch.manual_seed(2); full = make(full_dir); run_ppo_bootstrap(full, Dataset(), Dataset())
+            torch.manual_seed(2); part = make(part_dir, stop=1); run_ppo_bootstrap(part, Dataset(), Dataset())
+            partial = torch.load(os.path.join(part_dir, 'trajectory.pt'), map_location='cpu')
+            self.assertFalse(partial['completed'])
+            self.assertEqual(len(partial['transitions']), 1)
+            self.assertEqual(len(partial['ppo_history']), 0)
+            self.assertIn('ppo_critic', partial); self.assertIn('ppo_rng_state', partial)
+            self.assertIn('uv_state', partial); self.assertIn('parent_face_id', partial['transitions'][0])
+            repeated = make(part_dir, os.path.join(part_dir, 'trajectory.pt'), stop=1)
+            with self.assertRaisesRegex(ValueError, 'already reached'):
+                run_ppo_bootstrap(repeated, Dataset(), Dataset())
+            resume = make(part_dir, os.path.join(part_dir, 'trajectory.pt'))
+            run_ppo_bootstrap(resume, Dataset(), Dataset())
+            a = os.path.join(full_dir, 'trajectory.pt'); b = os.path.join(part_dir, 'trajectory.pt')
+            result = compare_runs(a, b)
+            self.assertTrue(result['match'], result['failures'])
+            self.assertEqual(result['global_steps'], [8, 8])
+            self.assertEqual(result['ppo_updates'], [1, 1])
+            changed = torch.load(b, map_location='cpu')
+            changed['policy']['node_encoder.bias'][0] += 1e-7
+            tiny = os.path.join(root, 'tiny.pt'); torch.save(changed, tiny)
+            tolerant = compare_runs(a, tiny, atol=1e-6, rtol=0.)
+            self.assertTrue(tolerant['match'])
+            self.assertGreater(tolerant['groups']['policy']['max_abs'], 0.)
+            changed['policy']['node_encoder.bias'][0] += .1
+            altered = os.path.join(root, 'altered.pt'); torch.save(changed, altered)
+            different = compare_runs(a, altered)
+            self.assertFalse(different['match'])
+            self.assertTrue(any(x['field'].startswith('policy') for x in different['failures']))
+
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:
             ckpt, mesh = os.path.join(root, 'bootstrap'), os.path.join(root, 'mesh')
