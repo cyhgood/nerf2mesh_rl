@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 import torch
-from nerf.refinement_fft import (target_fft, add_fft_features, detail_observation,
+from nerf.refinement_fft import (target_fft, add_fft_features, detail_observation, detail_face_neighbors,
                                  FFT_FEATURE_VERSION, FFT_DETAIL_FEATURE_VERSION)
 from nerf.refinement_gnn import RankedFFTFacePolicy, RankedTextureFacePolicy, policy_graph_state
 from test_refinement_graph import graph as make_graph
@@ -52,6 +52,47 @@ class FFTTests(unittest.TestCase):
             errors, mask = detail_observation(rgb, target, target_alpha, opacity, raster)
             self.assertFalse(mask[center], field)
             self.assertTrue(np.isfinite(errors).all(), field)
+
+    def test_adjacent_windows_use_center_face_and_exclude_background_or_non_neighbors(self):
+        triangles = torch.tensor([[0, 1, 2], [1, 0, 3], [2, 4, 5]])
+        neighbors = detail_face_neighbors(triangles)
+        raster = torch.tensor([[0, 0, 1], [0, 0, 1], [0, 0, 1]])
+        opacity = torch.ones(3, 3)
+        target = torch.ones(3, 3, 3)
+        prediction = target.clone()
+        prediction[1, 1] = .25
+        _, same_face = detail_observation(prediction, target, opacity, opacity, raster)
+        self.assertFalse(same_face[4])
+        error, valid, stats = detail_observation(prediction, target, opacity, opacity, raster,
+                                                  neighbors=neighbors, return_stats=True)
+        self.assertEqual(stats['valid_windows'], 1)
+        self.assertEqual(stats['image_border'], 8)
+        self.assertTrue(valid[4])
+
+        vertices = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., -1., 0.],
+                             [1., 1., 0.], [0., 2., 0.]])
+        graph, _, _, _ = make_graph(vertices, triangles.numpy())
+        obs = (raster.numpy().reshape(-1), None, None, None, None,
+               np.ones(9), np.ones(9, dtype=bool), error, valid, stats)
+        add_fft_features(graph, [obs], .08, detail=True, detail_window='adjacent')
+        np.testing.assert_array_equal(graph['detail_pixel_count'], [1, 0, 0])
+        self.assertEqual(graph['detail_raw'][0], error[4])
+        self.assertTrue(np.isnan(graph['detail_raw'][1]))
+        meta = graph['metadata']['candidate_info']['detail']
+        self.assertEqual(meta['window_counts']['valid_windows'], 1)
+        self.assertEqual(meta['valid_candidate_faces'], 1)
+        self.assertEqual(meta['valid_candidate_fraction'], .5)
+
+        for invalid_id, reason in ((2, 'face_window_on_otherwise_valid'), (-1, 'mesh_coverage_window')):
+            altered = raster.clone()
+            altered[0, 0] = invalid_id
+            _, valid, stats = detail_observation(prediction, target, opacity, opacity, altered,
+                                                  neighbors=neighbors, return_stats=True)
+            self.assertFalse(valid[4])
+            self.assertEqual(stats[reason], 1)
+        # Adding a third face on the common edge makes it non-manifold.
+        nonmanifold = torch.cat([triangles, torch.tensor([[0, 1, 6]])])
+        self.assertFalse(torch.any(detail_face_neighbors(nonmanifold)[0] == 1))
 
     def test_detail_aggregation_preserves_fft_and_marks_missing(self):
         vertices = np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])

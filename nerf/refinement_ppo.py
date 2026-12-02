@@ -267,14 +267,15 @@ def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5
     return logs
 
 class FFTFaceValueGNN(FaceValueGNN):
-    def __init__(self, detail=False):
+    def __init__(self, detail=False, detail_window='same_face'):
         super().__init__()
         self.fft_detail = detail
+        self.detail_window = detail_window
         if detail:
             self.node_encoder = nn.Linear(15, 32)
 
     def encode(self, graph):
         from nerf.refinement_gnn import SparseFacePolicy, validate_fft_graph
 
-        validate_fft_graph(graph, self.fft_detail)
+        validate_fft_graph(graph, self.fft_detail, self.detail_window)
         return SparseFacePolicy.encode(self, graph)

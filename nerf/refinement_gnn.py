@@ -95,20 +95,21 @@ class RankedTextureFacePolicy(TextureFacePolicy):
 
 class RankedFFTFacePolicy(RankedTextureFacePolicy):
     """Same sparse actor architecture with explicitly incompatible FFT semantics."""
-    def __init__(self, detail=False):
+    def __init__(self, detail=False, detail_window='same_face'):
         super().__init__()
         self.fft_detail = detail
+        self.detail_window = detail_window
         if detail:
             self.node_encoder = nn.Linear(15, 32)
 
     def encode(self, graph):
-        validate_fft_graph(graph, self.fft_detail)
+        validate_fft_graph(graph, self.fft_detail, self.detail_window)
         return SparseFacePolicy.encode(self, graph)
 
 
-def validate_fft_graph(graph, detail):
-    from nerf.refinement_fft import FFT_DETAIL_FEATURE_VERSION, FFT_FEATURE_VERSION
+def validate_fft_graph(graph, detail, detail_window='same_face'):
+    from nerf.refinement_fft import FFT_FEATURE_VERSION, detail_versions
 
-    version, width = (FFT_DETAIL_FEATURE_VERSION, 16) if detail else (FFT_FEATURE_VERSION, 13)
+    version, width = (detail_versions(detail_window)[0], 16) if detail else (FFT_FEATURE_VERSION, 13)
     if graph.get('texture_feature_version') != version or graph['node_features'].shape[1] != width:
         raise ValueError('FFT GNN requires matching graph feature version and width: ' + version)

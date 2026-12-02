@@ -300,3 +300,37 @@ has 16 columns and the actor and critic encode 15 after removing the existing
 budget column. Sampling and PPO replay use the same saved graph-to-face
 mapping. The added observation is detached from mesh and atlas optimization
 and is excluded from reward and loss.
+
+#### Adjacent-face detail windows
+
+For a new short training run, use the shared UV bootstrap command above
+with `--refine_fft_detail --refine_fft_detail_window adjacent` and a fresh
+output directory. The default `--refine_fft_detail_window same_face` keeps
+the original detail observation and checkpoint versions. Set the same mode
+when resuming a trajectory. Short evaluation selects the mode from the
+actor checkpoint, so its command needs no window flag.
+
+The adjacent mode accepts each of the nine raster pixels if it belongs to the
+center face or directly shares a geometry edge with that face. An edge must
+have exactly two incident triangles. Vertex-only contact, non-manifold edges,
+and indirect neighbors do not qualify. The same finite RGB, alpha, coverage
+and complete-window checks apply. The center pixel determines which face
+receives the error. This mode has separately versioned graph, actor, and
+critic contracts. Same-face and adjacent checkpoints cannot be interchanged
+as trajectories or parameter initialization sources. The UV mesh bootstrap
+is reusable.
+
+Each training round records `candidate_info.detail` in the JSON reports and
+trajectory, and the FFT branch of short evaluation records it under
+`detail_observation`. Check `valid_candidate_faces` and
+`valid_candidate_fraction` for coverage and `window_counts` for pixel-center
+counts across training views. Counts for nonfinite values, target foreground,
+mesh coverage, face relation, and nonfinite error can overlap.
+`face_window_on_otherwise_valid` isolates windows that pass the finite,
+foreground, and coverage checks but fail the face-relation rule.
+`image_border` counts centers outside the complete 3×3 interior.
+
+This implementation uses raster face IDs and geometry adjacency without a
+depth discontinuity test. Projected folds, grazing views, or self-occlusion
+between adjacent faces can still pass. Coverage depends on the mesh, its
+projection and resolution, and the opaque foreground mask.

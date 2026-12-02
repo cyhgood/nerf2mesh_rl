@@ -7,7 +7,7 @@ import torch
 
 from nerf.refinement_rl import file_sha256
 from nerf.refinement_fft import (FFT_FEATURE_VERSION, FFT_POLICY_VERSION, FFT_REWARD_VERSION,
-                                 FFT_DETAIL_FEATURE_VERSION, FFT_DETAIL_POLICY_VERSION)
+                                 FFT_CHECKPOINT_FEATURES, FFT_DETAIL_WINDOWS)
 from nerf.stage1_topology_checkpoint import restore_topology
 
 # Model/optimizer/loss settings must be reconstructed before Trainer is created.
@@ -29,11 +29,10 @@ def prepare_options(opt):
     config = trajectory.get('config', {})
     uv_mode = getattr(opt, 'refine_uv_short_eval', False)
     versions = (config.get('policy_architecture'), config.get('texture_feature_version'))
-    supported = {(FFT_POLICY_VERSION, FFT_FEATURE_VERSION)}
-    if uv_mode:
-        supported.add((FFT_DETAIL_POLICY_VERSION, FFT_DETAIL_FEATURE_VERSION))
+    supported = set(FFT_CHECKPOINT_FEATURES.items()) if uv_mode else {(FFT_POLICY_VERSION, FFT_FEATURE_VERSION)}
     if (versions not in supported or config.get('reward_version') != FFT_REWARD_VERSION or
-            config.get('action_mode') != 'categorical'):
+            config.get('action_mode') != 'categorical' or
+            config.get('fft_config', {}).get('detail_window', 'same_face') != FFT_DETAIL_WINDOWS.get(versions[0], 'same_face')):
         raise ValueError('FFT trajectory architecture, observation or reward version mismatch')
     if file_sha256(opt.refine_fft_bootstrap) != config.get('checkpoint_sha256'):
         raise ValueError('Bootstrap hash does not match FFT policy training origin')

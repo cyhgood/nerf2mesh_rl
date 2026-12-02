@@ -341,11 +341,15 @@ def action_counts(transition):
             'already_split_count': statuses.count('already_split')}
 
 
-def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture=False, texture_target_mask=False, fft_cutoff=None, fft_detail=False):
+def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture=False, texture_target_mask=False, fft_cutoff=None, fft_detail=False, detail_window='same_face'):
     if fft_cutoff is not None and (not training_dataset or texture):
         raise ValueError('FFT policy observations require training data and cannot include Sobel observations')
     if fft_detail and (fft_cutoff is None or not getattr(trainer.model, 'uv_joint_enabled', False)):
         raise ValueError('Detail observations require training-view FFT and joint UV rendering')
+    neighbors = None
+    if fft_detail and detail_window == 'adjacent':
+        from nerf.refinement_fft import detail_face_neighbors
+        neighbors = detail_face_neighbors(trainer.model.triangles)
     observations = []
     trainer.model.eval()
     with torch.no_grad():
@@ -394,7 +398,8 @@ def _observe_silhouette(trainer, dataset, views, training_dataset=False, texture
                 if fft_detail:
                     from nerf.refinement_fft import detail_observation
                     observation += detail_observation(prediction, target, images[..., 3],
-                                                      opacity.reshape(h, w), face_ids.reshape(h, w))
+                                                      opacity.reshape(h, w), face_ids.reshape(h, w),
+                                                      neighbors=neighbors, return_stats=True)
             observations.append(observation)
     return observations
 
@@ -475,12 +480,15 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     fft_mode = getattr(opt, 'refine_texture_observation', 'sobel') == 'fft'
     fft_cutoff = getattr(opt, 'refine_fft_cutoff', .08)
     fft_detail = getattr(opt, 'refine_fft_detail', False)
+    detail_window = getattr(opt, 'refine_fft_detail_window', 'same_face')
+    if detail_window != 'same_face' and not fft_detail:
+        raise ValueError('Alternate detail windows require FFT detail observations')
     if fft_detail and (not fft_mode or not getattr(opt, 'stage1_uv_joint', False)):
         raise ValueError('FFT detail observations require joint UV FFT PPO')
     critic_architecture = 'texture_face_value_gnn_budget_v1'
     if fft_detail:
-        from nerf.refinement_fft import FFT_DETAIL_CRITIC_VERSION
-        critic_architecture = FFT_DETAIL_CRITIC_VERSION
+        from nerf.refinement_fft import detail_versions
+        detail_feature, detail_policy, critic_architecture, detail_definition = detail_versions(detail_window)
     if fft_mode and (not ppo_enabled or getattr(opt, 'refine_policy', 'mlp') != 'gnn' or
             action_mode != 'categorical' or candidate_mode != 'area' or candidate_fraction != .5 or
             getattr(opt, 'lambda_image_grad', 0.) != 0 or getattr(opt, 'lambda_texture_weighted_grad', 0.) != 0 or
@@ -585,10 +593,11 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                       categorical_candidate_order='face_id_ascending_v1',
                       reward_missing_rule='sum valid RGB and silhouette improvements independently; require at least one observation and valid cost')
         if fft_detail:
-            from nerf.refinement_fft import DETAIL_DEFINITION, FFT_DETAIL_FEATURE_VERSION, FFT_DETAIL_POLICY_VERSION
-            config.update(texture_feature_version=FFT_DETAIL_FEATURE_VERSION, policy_architecture=FFT_DETAIL_POLICY_VERSION,
-                          texture_definition=FFT_DEFINITION + '; ' + DETAIL_DEFINITION)
+            config.update(texture_feature_version=detail_feature, policy_architecture=detail_policy,
+                          texture_definition=FFT_DEFINITION + '; ' + detail_definition)
             config['fft_config']['source'] = 'training target FFT and current UV detail recovery error'
+            if detail_window != 'same_face':
+                config['fft_config']['detail_window'] = detail_window
     if ppo_enabled:
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
         critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
@@ -619,6 +628,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
                         'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff', 'refine_fft_detail',
+                        'refine_fft_detail_window',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
@@ -634,14 +644,14 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     policy = (RankedTextureFacePolicy() if action_mode == 'categorical' else TextureFacePolicy()) if policy_type == 'gnn' else CandidatePolicy()
     if fft_mode:
         from nerf.refinement_gnn import RankedFFTFacePolicy
-        policy = RankedFFTFacePolicy(detail=fft_detail)
+        policy = RankedFFTFacePolicy(detail=fft_detail, detail_window=detail_window)
     critic = None
     if ppo_enabled:
         if ppo_baseline == 'critic':
             from nerf.refinement_ppo import FaceValueGNN
             if fft_mode:
                 from nerf.refinement_ppo import FFTFaceValueGNN
-                critic = FFTFaceValueGNN(detail=fft_detail)
+                critic = FFTFaceValueGNN(detail=fft_detail, detail_window=detail_window)
             else:
                 critic = FaceValueGNN()
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
@@ -665,7 +675,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             from nerf.refinement_gnn import RankedFFTFacePolicy
             if fft_mode != isinstance(initial, RankedFFTFacePolicy):
                 raise ValueError('FFT and Sobel actor versions cannot be mixed')
-            if fft_mode and (initial.fft_detail != fft_detail or initial.fft_cutoff != fft_cutoff):
+            if fft_mode and (initial.fft_detail != fft_detail or
+                             initial.detail_window != detail_window or initial.fft_cutoff != fft_cutoff):
                 raise ValueError('FFT actor initialization observation version or cutoff mismatch')
             policy.load_state_dict(initial.state_dict(), strict=True)
         critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
@@ -1023,7 +1034,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         count = len(model.triangles)
         use_texture = (policy_type == 'gnn' or candidate_mode == 'hybrid') and not fft_mode
         observe_gradient_reward = use_texture or weights[3] > 0
-        selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture, fft_cutoff=fft_cutoff if fft_mode else None, fft_detail=fft_detail)
+        selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture, fft_cutoff=fft_cutoff if fft_mode else None, fft_detail=fft_detail, detail_window=detail_window)
                      if ppo_enabled else _observe(trainer, val_data, selection_views, texture=use_texture))
         selection_observation_seconds = time.perf_counter() - policy_start if short_comparison else 0.
         before = _observe_silhouette(trainer, train_data, reward_views, training_dataset=True, texture=observe_gradient_reward)
@@ -1052,7 +1063,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                 from nerf.refinement_graph import add_texture_features
                 if fft_mode:
                     from nerf.refinement_fft import add_fft_features
-                    add_fft_features(graph, selection, fft_cutoff, detail=fft_detail)
+                    add_fft_features(graph, selection, fft_cutoff, detail=fft_detail, detail_window=detail_window)
                 else:
                     add_texture_features(graph, selection)
                 graph_state = policy_graph_state(graph)
@@ -1105,7 +1116,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         else:
             training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta)
         if graph_files is not None:
-            updated_selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture, fft_cutoff=fft_cutoff if fft_mode else None, fft_detail=fft_detail)
+            updated_selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture, fft_cutoff=fft_cutoff if fft_mode else None, fft_detail=fft_detail, detail_window=detail_window)
                                  if ppo_enabled else _observe(trainer, val_data, selection_views, texture=use_texture))
             updated_sums, updated_pixels, updated_views = visibility_counts(updated_selection, len(model.triangles))
             updated_kw = dict(candidate_mode=candidate_mode, area_fraction=area_fraction, texture_fraction=texture_fraction)
@@ -1120,7 +1131,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             if policy_type == 'gnn':
                 if fft_mode:
                     from nerf.refinement_fft import add_fft_features
-                    add_fft_features(updated_graph, updated_selection, fft_cutoff, detail=fft_detail)
+                    add_fft_features(updated_graph, updated_selection, fft_cutoff, detail=fft_detail, detail_window=detail_window)
                 else:
                     add_texture_features(updated_graph, updated_selection)
             updated_graph['metadata']['policy'] = 'shared ' + policy_type + ' policy'

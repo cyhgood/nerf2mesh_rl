@@ -146,6 +146,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_texture_observation', choices=['sobel', 'fft'], default='sobel')
     parser.add_argument('--refine_fft_detail', action='store_true',
                         help='add signed local UV detail recovery error to joint UV FFT PPO observations')
+    parser.add_argument('--refine_fft_detail_window', choices=('same_face', 'adjacent'), default='same_face',
+                        help='detail window acceptance rule; requires --refine_fft_detail for training')
     parser.add_argument('--refine_fft_cutoff', type=float, default=.08)
     parser.add_argument('--refine_policy', choices=['mlp', 'gnn'], default='mlp', help='multi-round shared policy architecture')
     parser.add_argument('--refine_rl_rounds', type=int, default=1, help='policy sampling and update rounds')
@@ -285,6 +287,8 @@ if __name__ == '__main__':
                                opt.refine_ppo_bootstrap_steps < 1 or opt.stage1_short_compare or opt.ckpt != 'scratch' or
                                opt.stage1_uv_atlas_size < 2 or opt.refine_gradient_ema_warmup_steps != 0):
         parser.error('UV joint mode requires bounded single-cascade Stage 1 PPO bootstrap, local refinement, --ckpt scratch, no extra EMA warmup, atlas size >= 2')
+    if opt.refine_fft_detail_window == 'adjacent' and not opt.refine_fft_detail:
+        parser.error('--refine_fft_detail_window adjacent requires --refine_fft_detail; evaluation follows the actor checkpoint')
     if opt.refine_fft_detail and (not opt.stage1_uv_joint or opt.refine_texture_observation != 'fft' or opt.refine_uv_short_eval):
         parser.error('--refine_fft_detail requires joint UV FFT PPO training; short evaluation reads the observation version from the actor')
     if opt.refine_texture_observation == 'fft':

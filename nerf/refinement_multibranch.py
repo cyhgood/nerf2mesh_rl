@@ -40,11 +40,10 @@ def load_trajectory_policy(path, checkpoint_hash, mesh_hash):
     if kind not in ('mlp', 'gnn'):
         raise ValueError('Unknown policy architecture in trajectory: {}'.format(kind))
     if kind == 'gnn':
-        from nerf.refinement_fft import (FFT_POLICY_VERSION, FFT_FEATURE_VERSION,
-                                         FFT_DETAIL_POLICY_VERSION, FFT_DETAIL_FEATURE_VERSION)
+        from nerf.refinement_fft import FFT_CHECKPOINT_FEATURES, FFT_DETAIL_WINDOWS
         from nerf.refinement_gnn import RankedFFTFacePolicy
         architecture = config.get('policy_architecture')
-        fft_versions = {FFT_POLICY_VERSION: FFT_FEATURE_VERSION, FFT_DETAIL_POLICY_VERSION: FFT_DETAIL_FEATURE_VERSION}
+        fft_versions = FFT_CHECKPOINT_FEATURES
         if architecture not in (POLICY_VERSION, TEXTURE_POLICY_VERSION, RANK_POLICY_VERSION, *fft_versions) or config.get('feature_version') != FEATURE_VERSION:
             raise ValueError('GNN checkpoint architecture or feature version mismatch')
         if architecture in (TEXTURE_POLICY_VERSION, RANK_POLICY_VERSION) and config.get('texture_feature_version') != TEXTURE_FEATURE_VERSION:
@@ -56,7 +55,10 @@ def load_trajectory_policy(path, checkpoint_hash, mesh_hash):
         if architecture not in (RANK_POLICY_VERSION, *fft_versions) and config.get('action_mode', 'bernoulli') != 'bernoulli':
             raise ValueError('GNN checkpoint action distribution mismatch')
         if architecture in fft_versions:
-            policy = RankedFFTFacePolicy(detail=architecture == FFT_DETAIL_POLICY_VERSION)
+            window = FFT_DETAIL_WINDOWS.get(architecture, 'same_face')
+            if config.get('fft_config', {}).get('detail_window', 'same_face') != window:
+                raise ValueError('FFT policy checkpoint detail window does not match its architecture')
+            policy = RankedFFTFacePolicy(detail=architecture in FFT_DETAIL_WINDOWS, detail_window=window)
         elif architecture == RANK_POLICY_VERSION:
             policy = RankedTextureFacePolicy()
         elif architecture == TEXTURE_POLICY_VERSION:

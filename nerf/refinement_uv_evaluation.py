@@ -70,7 +70,8 @@ def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
     model = trainer.model
     observations = _observe_silhouette(trainer, dataset, views, training_dataset=True,
                                        fft_cutoff=policy.fft_cutoff if method == 'fft_ppo' else None,
-                                       fft_detail=method == 'fft_ppo' and policy.fft_detail)
+                                       fft_detail=method == 'fft_ppo' and policy.fft_detail,
+                                       detail_window=policy.detail_window)
     sums, pixels, counts = visibility_counts(observations, len(model.triangles))
     vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
     triangles = model.triangles.cpu().numpy()
@@ -79,15 +80,15 @@ def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
         graph, ids, features, _ = build_face_graph(
             vertices, triangles, sums, pixels, counts, len(views), vertex_state['ema'], vertex_state['seen'],
             budget, budget, settings['fraction'], settings['min_area'], settings['self_loops'])
-        add_fft_features(graph, observations, policy.fft_cutoff, detail=policy.fft_detail)
+        add_fft_features(graph, observations, policy.fft_cutoff, detail=policy.fft_detail, detail_window=policy.detail_window)
         decisions = CategoricalFaceDecisions(policy, ids, features, budget, policy_graph_state(graph),
                                              deterministic=True, allow_stop=policy.allow_stop)
-        return ids, decisions
+        return ids, decisions, graph['metadata']['candidate_info'].get('detail')
     areas = _areas(vertices, triangles)
     ids = np.flatnonzero((pixels > 0) & np.isfinite(sums) & np.isfinite(areas) & (areas > settings['min_area']))
     if method == 'high_error':
-        return ids[np.lexsort((ids, -(sums[ids] / pixels[ids])))], None
-    return rng.permutation(ids), None
+        return ids[np.lexsort((ids, -(sums[ids] / pixels[ids])))], None, None
+    return rng.permutation(ids), None, None
 
 
 def _refine(trainer, order, decisions, budget, vertex_state):
@@ -142,7 +143,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
     report = {
         'bootstrap_sha256': bootstrap_hash, 'initial_mesh_sha256': mesh_hash,
         'stage0_sha256': checkpoint['stage0_sha256'], 'policy_checkpoint_sha256': policy_hash,
-        'policy_weights_sha256': actor_hash, 'fft_detail_observation': policy.fft_detail, 'policy_selection': 'greedy categorical FFT with checkpoint stop setting',
+        'policy_weights_sha256': actor_hash, 'fft_detail_observation': policy.fft_detail,
+        'fft_detail_window': policy.detail_window if policy.fft_detail else None, 'policy_selection': 'greedy categorical FFT with checkpoint stop setting',
         'uv_state_version': checkpoint['uv_state']['version'], 'atlas_size': opt.stage1_uv_atlas_size,
         'appearance': 'float UV base logits and directional coefficients',
         'selection_views': list(selection), 'selection_split': 'train',
@@ -180,9 +182,9 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
             del baseline
         branch = {'initial_state_sha256': initial, 'initial_topology_sha256': initial_topology, 'rounds': []}
         for index, (indices, seed) in enumerate(zip(samples, step_seeds), start=1):
-            actual, considered, migration = 0, 0, None
+            actual, considered, migration, detail = 0, 0, None, None
             if method != 'no_refine':
-                order, decisions = _select(trainer, train_data, selection, method, policy, vertex_state, budget, rng)
+                order, decisions, detail = _select(trainer, train_data, selection, method, policy, vertex_state, budget, rng)
                 actual, considered, migration = _refine(trainer, order, decisions, budget, vertex_state)
             before_offsets = model.vertices_offsets.detach().clone()
             current_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
@@ -207,7 +209,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint):
                 'round': index, 'global_step': trainer.global_step, 'faces': len(model.triangles),
                 'vertices': len(model.vertices), 'actual_added_faces': actual, 'considered_faces': considered,
                 'unused_face_budget': budget - actual if method != 'no_refine' else None,
-                'optimizer_migration': migration, 'scheduler_epoch': scheduler.last_epoch,
+                'detail_observation': detail, 'optimizer_migration': migration, 'scheduler_epoch': scheduler.last_epoch,
                 'learning_rates': [group['lr'] for group in optimizer.param_groups],
                 'topology_sha256': topology_hash, 'training_seconds': training_seconds,
                 'vertex_offset_update': _parameter_change(before_offsets, model.vertices_offsets),
