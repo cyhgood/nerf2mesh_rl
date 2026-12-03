@@ -647,3 +647,24 @@ small nonzero UV triangles are listed separately. A fresh layout has no
 reference orientation from the old chart arrangement. Its shared edges
 must have triangle interiors on opposite sides. For subsequent UV motion,
 the last accepted layout supplies the reference orientation.
+
+For an original layout whose failure is positive-area overlap, the repair
+now tries **local overlap isolation first**. It selects a small set of
+faces covering the detected overlap pairs and gives only those faces new
+UV corner indices in empty padded atlas tiles. Original UV coordinates and
+untouched face indices remain identical. It first tries the original UV
+scale and can try smaller tiles for the moved faces if packing fails.
+Packing uses conservative occupancy and a bilinear sampling guard. All
+faces receive the original global safety checks, and the local repair
+preserves each face's original orientation. Both texture tensors are
+re-baked from the source UVs inside reserved tiles. Other texels remain
+unchanged. Texture information already conflated in the source overlap
+cannot be recovered from that atlas alone.
+
+The report's `uv_initial_repair.local_repair` records detected overlap pairs,
+the moved face IDs, tile rectangles, scale, and preservation counts. If no
+local candidate is safe or a tile lacks texel coverage, the run records
+that failure and tries the existing full xatlas fallback. A failed fallback
+still produces `uv_repair_diagnostics.json`. Pass the same
+`--refine_uv_alternation_compare --refine_uv_repair_initial` arguments in a
+new output directory to use the local-first flow.
