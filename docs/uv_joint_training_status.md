@@ -473,13 +473,22 @@ resolution and failing phase and retains previously completed results.
 
 #### Experimental UV relaxation after refinement
 
-The requested reference is *Joint UV Optimization and Texture Baking*.
-During implementation, requests to arXiv, Crossref, Semantic Scholar
-and other paper indexes were blocked by the network proxy. GitHub searches
-for the exact title did not identify a verifiable official repository.
-This repository therefore implements an adaptation of the requested
-symmetric Dirichlet objective, with paper and official optimizer verification
-pending.
+The reference is [*Joint UV Optimization and Texture Baking*](https://dl.acm.org/doi/10.1145/3617683).
+The author's project notes describe view-dependent spherical-harmonic UV offsets in a local tangent frame,
+normal-direction geometry updates, and per-chart bijective UV optimization weighted by image loss. They
+describe edge-edge collision checks, step-size control and a smooth collision energy. [Author project notes](https://github.com/JulianKnodt/julianknodt.github.io/blob/master/papers/joint_uv_optimization_and_texture_baking.md)
+
+The supplementary repository identifies itself as a model dataset. Its public tree at
+`cc62c0d1e30e1eb3b22c8efb522d3fca00933979` contains example assets, Blender files and preprocessing
+scripts. In particular, `reparam.py` initializes UVs with xatlas. The public source reviewed here
+does not expose the complete joint optimizer. The supplied PDF exceeded the executor's 32 MiB
+transfer limit, and the ACM PDF request was blocked by the network proxy. Exact equations and
+solver settings remain unverified against the full text. [Supplementary repository](https://github.com/JulianKnodt/texture_baking_supplementary/tree/cc62c0d1e30e1eb3b22c8efb522d3fca00933979)
+
+This adaptation keeps the repository's existing geometry and directional RGB model, pins chart
+boundaries and optimizes only interior UVs. It uses per-face training RGB weights and rejects
+unsafe proposed end states. The author's chart mobility, continuous collision handling, parallax
+mapping and final view-independent rebake are outside this implementation.
 
 For RL training, add `--refine_uv_alternate_steps 3 --refine_uv_pre_steps 5
 --refine_uv_alternate_lr 0.0001` to a joint UV PPO round with at least six
