@@ -212,6 +212,44 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                 metrics['overall'][name] = float(np.mean(values)) if all(v is not None for v in values) else None
         return metrics, shapes, masks
 
+    repair_required = getattr(opt, 'refine_uv_repair_initial', False)
+    if repair_required:
+        if not alt_compare:
+            raise ValueError('UV bootstrap repair requires the four-arm comparison')
+        from nerf.refinement_uv_repair import repair_uv_layout
+
+        restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
+        def capture(views):
+            rendered = []
+            observations = _observe_silhouette(
+                trainer, val_data, views, texture=True, texture_target_mask=True,
+                rgb_consumer=lambda prediction, target: rendered.append(prediction.detach().cpu().float().clone()))
+            return rendered, observations
+
+        before, originals = capture(evaluation)
+        original_id = bootstrap_hash
+        repair = repair_uv_layout(trainer)
+        after, repaired = capture(evaluation)
+        shapes = [row[4] for row in originals]
+        masks = [row[9].copy() for row in originals]
+        repair.update(original_bootstrap_sha256=original_id, validation_views=list(evaluation),
+                      before_metrics=full_frame_metrics(originals, evaluation, shapes, masks),
+                      after_metrics=full_frame_metrics(repaired, evaluation, shapes, masks),
+                      render_delta=[{'view_id': int(view), 'rgb_mae': (new - old).abs().mean().item(),
+                                     'rgb_max_abs': (new - old).abs().max().item()}
+                                    for view, old, new in zip(evaluation, before, after)])
+        del before, after, originals, repaired
+        repaired_path = os.path.join(output, 'repaired_bootstrap_stage1.pt')
+        checkpoint = dict(checkpoint, **_live_state(trainer), uv_initial_repair=repair,
+                          source_uv_initialization=checkpoint.get('uv_initialization'),
+                          uv_initialization={'version': checkpoint['uv_state']['version'],
+                                             'initialization': repair.get('appearance_transfer', 'repair')})
+        _save(repaired_path, checkpoint)
+        bootstrap_hash = file_sha256(repaired_path)
+        checkpoint = torch.load(repaired_path, map_location='cpu')
+        report.update(bootstrap_sha256=bootstrap_hash, uv_initial_repair=dict(repair, checkpoint=repaired_path))
+        expected = {key: _state_hash(checkpoint[key]) for key in _LIVE_STATE_KEYS}
+
     if atlas_trial is not None:
         report['metrics']['psnr'] = 'mean per-view full-frame -10 log10(RGB MSE), unit range; null if any view has zero MSE'
         if extra_meters:
@@ -302,8 +340,19 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         branch['total_added_faces'] = sum(row['actual_added_faces'] for row in branch['rounds'])
         branch['total_training_seconds'] = sum(row['training_seconds'] for row in branch['rounds'])
         if alt_compare:
-            branch['total_uv_seconds'] = sum(row['uv_stage']['stage_seconds']
-                                             for row in branch['rounds'] if row['uv_stage'])
+            uv_stages = [row['uv_stage'] for row in branch['rounds'] if row['uv_stage']]
+            branch['total_uv_seconds'] = sum(stage['stage_seconds'] for stage in uv_stages)
+            if enable_uv:
+                branch['uv_updates'] = {key: sum(stage[key] for stage in uv_stages)
+                                        for key in ('attempted', 'accepted', 'rejected')}
+                reasons = {}
+                for stage in uv_stages:
+                    for reason, count in stage['reasons'].items():
+                        reasons[reason] = reasons.get(reason, 0) + count
+                    if 'skipped' in stage:
+                        key = 'skipped:' + stage['skipped']
+                        reasons[key] = reasons.get(key, 0) + 1
+                branch['uv_updates']['reasons'] = reasons
         branch['atlas_update_from_bootstrap'] = {name: _parameter_change(initial_atlas[name], value)
                                                 for name, value in model.uv_appearance.named_parameters()}
         branch['elapsed_seconds'] = time.perf_counter() - branch_started
@@ -320,7 +369,13 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
     if not report['policy_unchanged']:
         raise RuntimeError('Fixed FFT actor changed during evaluation')
     report['elapsed_seconds'] = time.perf_counter() - started_run
+    if repair_required:
+        report['uv_update_failures'] = [name for name in ('no_refine_uv', 'fft_ppo_uv')
+                                        if not report['branches'][name]['uv_updates']['accepted']]
     _save_json(os.path.join(output, 'uv_short_evaluation.json'), report)
+    if repair_required and report['uv_update_failures']:
+        raise RuntimeError('Repaired comparison recorded no accepted UV steps in: ' +
+                           ', '.join(report['uv_update_failures']) + '; see uv_short_evaluation.json')
     return report
 
 

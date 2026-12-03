@@ -432,6 +432,26 @@ class UVPPOTest(unittest.TestCase):
                 for path in branch['test']['images'].values():
                     self.assertTrue((Path(opt.refine_experiment_output) / path).is_file())
 
+            opt.refine_uv_repair_initial = True
+            opt.refine_experiment_output = os.path.join(root, 'alternation-repaired')
+            def fake_repair(trainer):
+                with torch.no_grad():
+                    trainer.model.uv_appearance.base_logits.add_(.1)
+                return {'original_layout_issue': 'uv_triangle_overlap', 'repaired_layout_issue': None}
+
+            accepted = {'attempted': 1, 'accepted': 1, 'rejected': 0, 'reasons': {}}
+            with mock.patch('nerf.refinement_uv_repair.repair_uv_layout', side_effect=fake_repair), \
+                 mock.patch('nerf.refinement_uv_alternation.relax_uv', side_effect=lambda *args: dict(accepted)):
+                repaired = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            repaired_path = Path(repaired['uv_initial_repair']['checkpoint'])
+            self.assertEqual(repaired['actor_bootstrap_sha256'], file_sha256(bootstrap_path))
+            self.assertEqual(repaired['bootstrap_sha256'], file_sha256(repaired_path))
+            self.assertNotEqual(repaired['bootstrap_sha256'], repaired['actor_bootstrap_sha256'])
+            self.assertGreater(repaired['uv_initial_repair']['render_delta'][0]['rgb_mae'], 0)
+            self.assertEqual(repaired['uv_update_failures'], [])
+            self.assertTrue(all(branch['initial_state_sha256'] == repaired['branches']['fft_ppo']['initial_state_sha256']
+                                for branch in repaired['branches'].values()))
+
     def test_detail_short_trajectory_replay_and_resume_version(self):
         from nerf.refinement_fft import FFT_ADJACENT_FEATURE_VERSION, FFT_ADJACENT_POLICY_VERSION, FFT_ADJACENT_CRITIC_VERSION
 

@@ -592,3 +592,41 @@ Containment is inferred and can be ambiguous when original triangles overlap.
 Older final files lack a complete series of intermediate UV states and
 parent maps. A final file also cannot show exactly when a difference arose
 within an unobserved round.
+
+#### Repair an overlapping initial UV bootstrap
+
+Run the four-arm comparison above in a fresh output directory with
+`--refine_uv_repair_initial`. Keep the original bootstrap, actor, views and
+training budget. The entry point validates the original actor against its
+exact originating bootstrap before generating a new one.
+
+The initial implementation uses xatlas with zero chart grow/seed iterations,
+default winding behavior and default packing. The Stage 0 bake and bootstrap
+warmup sample the layout and persist its coordinates and indices as-is.
+They do not repair intersections. The repair report reruns the legacy
+unwrap on the bootstrap's base geometry and checks whether the stored
+coordinates and corner indices are reproduced. An exact repeated overlap
+supports an unwrap-origin diagnosis. A mismatch can reflect different
+xatlas builds, ordering or geometry and cannot by itself identify the cause.
+
+The repair re-unwraps the full optimized surface using winding enforcement,
+four texels of packing padding and retry settings of four and eight chart
+iterations. It validates face-to-corner correspondence, single-atlas
+packing, nondegenerate triangles, shared-edge orientation and overlap with
+the original safety threshold. It rejects unsuitable layouts, including
+layouts with no interior UV vertices. It transfers base logits and
+directional float coefficients through geometry face IDs and barycentric
+coordinates, with the original bilinear sampler and nearest valid texel
+fill. This resampling can change the rendered appearance. The optimizer
+keeps its geometry state and schedule, and starts fresh Adam state for both
+atlas tensors because their texel coordinates changed.
+
+`repaired_bootstrap_stage1.pt` is written into the new run. The four arms
+reload that exact checkpoint, and the report distinguishes its hash from
+the actor's unchanged training origin. `uv_initial_repair` includes before
+and after validation metrics and per-view rendered RGB differences. The
+four-arm report also retains final test PSNR, fixed crop images, counts
+for attempted, accepted and rejected UV steps, and reasons for skips.
+If either UV-on arm cannot accept a coordinate change, the run saves the
+report and exits with a diagnostic error. The original checkpoints remain
+available for the existing read-only overlap diagnosis.

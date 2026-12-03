@@ -212,6 +212,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_uv_alternate_lr', type=float, default=1e-4)
     parser.add_argument('--refine_uv_alternation_compare', action='store_true',
                         help='run matched RL/no-refine and UV-on/off controls')
+    parser.add_argument('--refine_uv_repair_initial', action='store_true',
+                        help='re-unwrap and migrate the original UV bootstrap before the four-arm comparison')
     parser.add_argument('--refine_uv_test_view', type=int)
     parser.add_argument('--refine_uv_test_crop', nargs=4, type=int, metavar=('X', 'Y', 'WIDTH', 'HEIGHT'))
     parser.add_argument('--refine_fft_short_eval', action='store_true', help='evaluate FFT policy and baselines from a saved bootstrap')
@@ -243,6 +245,8 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.refine_uv_repair_initial and not opt.refine_uv_alternation_compare:
+        parser.error('--refine_uv_repair_initial requires --refine_uv_alternation_compare')
     if opt.refine_uv_alternation_compare:
         if opt.refine_uv_atlas_compare or opt.refine_uv_alternate_steps <= 0:
             parser.error('UV alternation comparison requires positive UV steps and a single fixed atlas')

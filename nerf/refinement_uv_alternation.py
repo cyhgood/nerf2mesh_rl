@@ -156,7 +156,8 @@ def relax_uv(model, observations, steps, lr):
             optimizer.step()
             param[fixed] = before[fixed]
             candidate = param.detach().cpu().numpy().astype(np.float64)
-            reason = uv_safety_reason(candidate, corners, ref_det, pinned, reference_uv)
+            reason = ('no_uv_coordinate_change' if torch.equal(param, before) else
+                      uv_safety_reason(candidate, corners, ref_det, pinned, reference_uv))
             if reason is None:
                 updated = float(energy())
                 if not np.isfinite(updated) or updated > value:
