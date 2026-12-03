@@ -560,3 +560,35 @@ feeds selection or reward. The report includes full-frame test PSNR and each
 arm saves the same target, rendered and absolute RGB error crops plus a final
 mesh/UV/optimizer checkpoint. Run this in a new output directory. Comparison
 is one-shot; trajectory training supports round-boundary continuation.
+
+#### Read-only UV overlap diagnosis
+
+Use the exact bootstrap named by the fixed comparison and the final files
+from the failed UV-on branches. The command reads trusted PyTorch checkpoints
+on CPU and writes one new JSON file.
+
+```bash
+python scripts/diagnose_uv_overlap.py \
+  --bootstrap "$source_dir/bootstrap_stage1.pt" \
+  --final "$root/results/no_refine_uv/final_stage1.pt" "$root/results/fft_ppo_uv/final_stage1.pt" \
+  --output "$root/results/uv_overlap_diagnosis.json"
+```
+
+`threshold_counts.production_flagged` uses the production AABB and
+separating-axis criteria on nondegenerate faces. The report independently
+clips candidate triangles using exact rational representations of the
+stored coordinates. It reports positive-area overlap, edge contact,
+vertex contact, or separation. `--near` controls the additional diagnostic
+band and never changes the runtime safety threshold. Representative pairs
+are capped per classification by `--examples`. The signed projection margin
+is the smallest overlap along the six test axes, not Euclidean distance.
+The intersection area is in normalized UV units squared.
+
+Compare the bootstrap and finals using the explicit source hashes, counts,
+and pair samples. For a refined final, the inheritance diagnostic checks
+UV corner geometry owners, original UV vertex coordinates, last available
+parent indices, geometric containment, and grouped area conservation.
+Containment is inferred and can be ambiguous when original triangles overlap.
+Older final files lack a complete series of intermediate UV states and
+parent maps. A final file also cannot show exactly when a difference arose
+within an unobserved round.

@@ -49,6 +49,17 @@ def uv_safety_reason(uv, faces, reference_det, pinned, reference_uv):
     area = _det(_edges(triangles))
     if np.any(np.abs(area) <= 1e-12) or np.any(np.sign(area) != np.sign(reference_det)):
         return 'flipped_or_degenerate_uv'
+    for _, _, overlap in uv_sat_batches(triangles):
+        if np.any((overlap > UV_OVERLAP_TOLERANCE).all(axis=1)):
+            return 'uv_triangle_overlap'
+    return None
+
+
+UV_OVERLAP_TOLERANCE = 8 * np.finfo(np.float64).eps
+
+
+def uv_sat_batches(triangles, padding=0.):
+    """Yield unordered candidate pairs and their six signed projection overlaps."""
     lower, upper = triangles.min(axis=1), triangles.max(axis=1)
     order = np.argsort(lower[:, 0], kind='stable')
     axes = np.roll(triangles, -1, axis=1) - triangles
@@ -56,18 +67,17 @@ def uv_safety_reason(uv, faces, reference_det, pinned, reference_uv):
     axes /= np.linalg.norm(axes, axis=-1, keepdims=True)
     ranked_min = lower[order, 0]
     for rank, left in enumerate(order):
-        end = np.searchsorted(ranked_min, upper[left, 0], side='left')
+        end = np.searchsorted(ranked_min, upper[left, 0] + padding, side='right' if padding else 'left')
         right = order[rank + 1:end]
-        right = right[(lower[right, 1] < upper[left, 1]) & (upper[right, 1] > lower[left, 1])]
+        right = right[(lower[right, 1] < upper[left, 1] + padding) &
+                      (upper[right, 1] > lower[left, 1] - padding)]
         if not len(right):
             continue
         pair_axes = np.concatenate((np.broadcast_to(axes[left], (len(right), 3, 2)), axes[right]), axis=1)
         a = np.einsum('pki,vi->pkv', pair_axes, triangles[left])
         b = np.einsum('pki,pvi->pkv', pair_axes, triangles[right])
         overlap = np.minimum(a.max(-1), b.max(-1)) - np.maximum(a.min(-1), b.min(-1))
-        if np.any((overlap > 8 * np.finfo(np.float64).eps).all(axis=1)):
-            return 'uv_triangle_overlap'
-    return None
+        yield left, right, overlap
 
 
 def _reference(vertices, faces, uv_det):
