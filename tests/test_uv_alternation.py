@@ -27,7 +27,7 @@ def test_boundary_flip_and_chart_overlap():
     assert uv_safety_reason(uv, faces, det, pinned, uv) is None
     folded = uv.copy()
     folded[4] = [1, .5]
-    assert uv_safety_reason(folded, faces, det, pinned, uv) == 'flipped_or_degenerate_uv'
+    assert uv_safety_reason(folded, faces, det, pinned, uv) == 'degenerate_uv'
     outside = uv.copy()
     outside[4, 0] = 1.1
     assert uv_safety_reason(outside, faces, det, pinned, uv) == 'outside_atlas'

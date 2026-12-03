@@ -88,3 +88,48 @@ def test_rebake_transfers_base_and_directional_tensors(monkeypatch):
     torch.testing.assert_close(rebaked.base_logits, torch.full_like(rebaked.base_logits, .3))
     torch.testing.assert_close(rebaked.direction_coefficients, torch.full_like(rebaked.direction_coefficients, -.4))
     assert stats['rasterized_texels'] == 1
+
+
+def test_candidate_diagnostics_distinguish_degenerate_small_and_flipped_uv():
+    from nerf.refinement_uv_repair import layout_diagnostics
+    from nerf.refinement_uv_alternation import uv_safety_reason
+
+    geometry = np.arange(12).reshape(4, 3)
+    uv = np.array([[0, 0], [.1, 0], [.2, 0],
+                   [0, 0], [.1, 0], [0, 1e-12],
+                   [0, 0], [0, .1], [.1, 0],
+                   [0, 0], [.1, 0], [0, .1]], dtype=np.float64)
+    world = np.tile([[0., 0., 0.], [2., 0., 0.], [0., 1., 0.]], (4, 1))
+    diagnostics = layout_diagnostics(world, geometry, uv, geometry, 512, np.ones(4))
+    assert set(diagnostics) == {'degenerate_uv', 'uv_area_below_threshold', 'flipped_uv'}
+    for reason, index in (('degenerate_uv', 0), ('uv_area_below_threshold', 1), ('flipped_uv', 2)):
+        row, = diagnostics[reason]['examples']
+        assert row['face_id'] == index
+        assert row['area_3d'] == 1.
+        np.testing.assert_array_equal(row['uv_coordinates'], uv[geometry[index]])
+    assert diagnostics['degenerate_uv']['examples'][0]['signed_uv_area'] == 0.
+    assert 0 < diagnostics['uv_area_below_threshold']['examples'][0]['signed_uv_area'] <= 5e-13
+    assert diagnostics['flipped_uv']['examples'][0]['signed_uv_area'] < 0.
+    single = uv[geometry[2]]
+    assert uv_safety_reason(single, np.array([[0, 1, 2]]), None, np.ones(3, bool), single) is None
+    assert uv_safety_reason(single, np.array([[0, 1, 2]]), np.ones(1), np.ones(3, bool), single) == 'flipped_uv'
+
+
+def test_rewrap_exhaustion_reports_each_candidate_and_uses_normalized_fallbacks():
+    from nerf.refinement_uv_repair import UVRepairError
+    xy, faces = fan()
+    invalid = xy.copy()
+    invalid[4] = [.5, 0.]
+    world = np.pad(xy, ((0, 0), (0, 1))) * 200
+    model = SimpleNamespace(vertices=torch.as_tensor(world), triangles=torch.as_tensor(faces),
+                            uv_vertices=torch.as_tensor(invalid), uv_faces=torch.as_tensor(faces),
+                            uv_appearance=UVAppearance(4, 4), vertices_offsets=torch.zeros(5, 3))
+    with mock.patch('nerf.refinement_uv_repair.unwrap_initial_uv', return_value=(invalid, faces, None)) as unwrap:
+        with pytest.raises(UVRepairError, match='degenerate_uv') as caught:
+            repair_uv_layout(SimpleNamespace(model=model))
+    report = caught.value.diagnostics
+    assert report['rejected_layouts'] == {'degenerate_uv': 4}
+    assert report['attempts'][0]['face_issues']['degenerate_uv']['examples'][0]['face_id'] == 0
+    for call in unwrap.call_args_list[-2:]:
+        assert np.ptp(call.args[0], axis=0).max() == 1.
+        assert call.kwargs['repair_max_cost'] == 1.

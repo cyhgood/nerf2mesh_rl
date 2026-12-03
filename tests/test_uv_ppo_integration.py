@@ -452,6 +452,17 @@ class UVPPOTest(unittest.TestCase):
             self.assertTrue(all(branch['initial_state_sha256'] == repaired['branches']['fft_ppo']['initial_state_sha256']
                                 for branch in repaired['branches'].values()))
 
+            from nerf.refinement_uv_repair import UVRepairError
+            opt.refine_experiment_output = os.path.join(root, 'repair-diagnostic-failure')
+            failure = UVRepairError('degenerate_uv', {'attempts': [{'issue': 'degenerate_uv'}]})
+            with mock.patch('nerf.refinement_uv_repair.repair_uv_layout', side_effect=failure):
+                with self.assertRaisesRegex(RuntimeError, 'uv_repair_diagnostics.json'):
+                    run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            diagnostics_path = Path(opt.refine_experiment_output) / 'uv_repair_diagnostics.json'
+            self.assertEqual(json.loads(diagnostics_path.read_text())['attempts'][0]['issue'], 'degenerate_uv')
+            self.assertFalse((diagnostics_path.parent / 'repaired_bootstrap_stage1.pt').exists())
+
+
     def test_detail_short_trajectory_replay_and_resume_version(self):
         from nerf.refinement_fft import FFT_ADJACENT_FEATURE_VERSION, FFT_ADJACENT_POLICY_VERSION, FFT_ADJACENT_CRITIC_VERSION
 

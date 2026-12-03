@@ -200,7 +200,7 @@ class UVAppearance(torch.nn.Module):
 UV_STATE_VERSION = 'stage1_uv_world_direction_v1'
 
 
-def unwrap_initial_uv(vertices, triangles, *, repair_resolution=None, repair_iterations=4):
+def unwrap_initial_uv(vertices, triangles, *, repair_resolution=None, repair_iterations=4, repair_max_cost=2.0):
     """Unwrap once, rejecting any xatlas change to geometric face corners."""
     import xatlas
     v, f = np.asarray(vertices), np.asarray(triangles)
@@ -217,6 +217,7 @@ def unwrap_initial_uv(vertices, triangles, *, repair_resolution=None, repair_ite
     else:
         chart.fix_winding = True
         chart.max_iterations = repair_iterations
+        chart.max_cost = repair_max_cost
         pack.padding = 4
         pack.resolution = repair_resolution
     atlas.generate(chart_options=chart, pack_options=pack)

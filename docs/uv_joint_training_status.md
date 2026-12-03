@@ -610,8 +610,11 @@ supports an unwrap-origin diagnosis. A mismatch can reflect different
 xatlas builds, ordering or geometry and cannot by itself identify the cause.
 
 The repair re-unwraps the full optimized surface using winding enforcement,
-four texels of packing padding and retry settings of four and eight chart
-iterations. It validates face-to-corner correspondence, single-atlas
+four texels of packing padding. It first tries four and eight chart
+iterations on the optimized geometry, then tries more restrictive chart
+growing on normalized optimized and base geometry. The normalization
+only changes xatlas charting inputs; scene geometry, camera parameters
+and training state keep their original scale. It validates face-to-corner correspondence, single-atlas
 packing, nondegenerate triangles, shared-edge orientation and overlap with
 the original safety threshold. It rejects unsuitable layouts, including
 layouts with no interior UV vertices. It transfers base logits and
@@ -630,3 +633,17 @@ for attempted, accepted and rejected UV steps, and reasons for skips.
 If either UV-on arm cannot accept a coordinate change, the run saves the
 report and exits with a diagnostic error. The original checkpoints remain
 available for the existing read-only overlap diagnosis.
+
+
+If no layout passes, inspect `uv_repair_diagnostics.json` in that run's output
+directory. Each attempt records its chart settings, counts by face failure,
+and examples with face and corner IDs, UV coordinates, signed UV area,
+estimated signed texel area and optimized 3D area. Successful repairs
+include the same attempt records under `uv_initial_repair.diagnostics`.
+The minimum absolute UV area remains 5e-13 in normalized UV units squared
+(equivalent to the existing 1e-12 absolute determinant cutoff). The
+diagnostic texel area uses the recorded atlas resolution. Zero-area and
+small nonzero UV triangles are listed separately. A fresh layout has no
+reference orientation from the old chart arrangement. Its shared edges
+must have triangle interiors on opposite sides. For subsequent UV motion,
+the last accepted layout supplies the reference orientation.

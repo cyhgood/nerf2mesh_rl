@@ -37,6 +37,22 @@ def _pinned(geometry, corners, count):
     return pinned
 
 
+UV_MIN_ABS_DETERMINANT = 1e-12
+
+
+def uv_face_issues(det, reference_det=None):
+    finite = np.isfinite(det)
+    issues = {'nonfinite_uv_area': ~finite, 'degenerate_uv': finite & (det == 0),
+              'uv_area_below_threshold': finite & (det != 0) & (np.abs(det) <= UV_MIN_ABS_DETERMINANT)}
+    if reference_det is not None:
+        issues['invalid_uv_reference_orientation'] = (~np.isfinite(reference_det) |
+                                                       (np.abs(reference_det) <= UV_MIN_ABS_DETERMINANT))
+        issues['flipped_uv'] = (finite & (np.abs(det) > UV_MIN_ABS_DETERMINANT) &
+                                ~issues['invalid_uv_reference_orientation'] &
+                                (np.sign(det) != np.sign(reference_det)))
+    return issues
+
+
 def uv_safety_reason(uv, faces, reference_det, pinned, reference_uv):
     """Check all UV faces, including positive-area overlap across charts."""
     if not np.isfinite(uv).all():
@@ -47,8 +63,9 @@ def uv_safety_reason(uv, faces, reference_det, pinned, reference_uv):
         return 'moved_chart_boundary_or_seam'
     triangles = uv[faces]
     area = _det(_edges(triangles))
-    if np.any(np.abs(area) <= 1e-12) or np.any(np.sign(area) != np.sign(reference_det)):
-        return 'flipped_or_degenerate_uv'
+    for reason, mask in uv_face_issues(area, reference_det).items():
+        if mask.any():
+            return reason
     for _, _, overlap in uv_sat_batches(triangles):
         if np.any((overlap > UV_OVERLAP_TOLERANCE).all(axis=1)):
             return 'uv_triangle_overlap'

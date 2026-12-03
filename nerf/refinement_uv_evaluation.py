@@ -216,7 +216,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
     if repair_required:
         if not alt_compare:
             raise ValueError('UV bootstrap repair requires the four-arm comparison')
-        from nerf.refinement_uv_repair import repair_uv_layout
+        from nerf.refinement_uv_repair import UVRepairError, repair_uv_layout
 
         restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
         def capture(views):
@@ -228,7 +228,12 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
 
         before, originals = capture(evaluation)
         original_id = bootstrap_hash
-        repair = repair_uv_layout(trainer)
+        try:
+            repair = repair_uv_layout(trainer)
+        except UVRepairError as error:
+            path = os.path.join(output, 'uv_repair_diagnostics.json')
+            _save_json(path, dict(error.diagnostics, original_bootstrap_sha256=original_id))
+            raise RuntimeError(f'{error}; see {path}') from error
         after, repaired = capture(evaluation)
         shapes = [row[4] for row in originals]
         masks = [row[9].copy() for row in originals]
