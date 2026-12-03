@@ -205,6 +205,15 @@ if __name__ == '__main__':
                         help='rebuild and evaluate two fixed square UV atlases from the same initial mesh')
     parser.add_argument('--refine_uv_perceptual_metrics', action='store_true',
                         help='include per-view SSIM and VGG LPIPS in the atlas resolution comparison')
+    parser.add_argument('--refine_uv_alternate_steps', type=int, default=0,
+                        help='experimental UV Adam attempts between geometry/atlas and atlas-only phases')
+    parser.add_argument('--refine_uv_pre_steps', type=int, default=5,
+                        help='geometry plus atlas steps within each alternating round')
+    parser.add_argument('--refine_uv_alternate_lr', type=float, default=1e-4)
+    parser.add_argument('--refine_uv_alternation_compare', action='store_true',
+                        help='run matched RL/no-refine and UV-on/off controls')
+    parser.add_argument('--refine_uv_test_view', type=int)
+    parser.add_argument('--refine_uv_test_crop', nargs=4, type=int, metavar=('X', 'Y', 'WIDTH', 'HEIGHT'))
     parser.add_argument('--refine_fft_short_eval', action='store_true', help='evaluate FFT policy and baselines from a saved bootstrap')
     parser.add_argument('--refine_fft_no_refine_reference', default='', help='existing FFT comparison directory; run only continuous no-refine control')
     parser.add_argument('--refine_fft_bootstrap', default='', help='matching Stage 1 PPO bootstrap checkpoint')
@@ -234,6 +243,14 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.refine_uv_alternation_compare:
+        if opt.refine_uv_atlas_compare or opt.refine_uv_alternate_steps <= 0:
+            parser.error('UV alternation comparison requires positive UV steps and a single fixed atlas')
+        if opt.refine_uv_test_view is None or opt.refine_uv_test_crop is None:
+            parser.error('Set the fixed test view and crop before running the comparison')
+        opt.refine_uv_short_eval = True
+    elif opt.refine_uv_test_view is not None or opt.refine_uv_test_crop is not None:
+        parser.error('Fixed test view and crop require --refine_uv_alternation_compare')
     if opt.refine_uv_atlas_compare:
         atlas_started = time.perf_counter()
         if min(opt.refine_uv_atlas_compare) < 2 or len(set(opt.refine_uv_atlas_compare)) != 2:
@@ -261,6 +278,12 @@ if __name__ == '__main__':
     if opt.refine_fft_short_eval or opt.refine_uv_short_eval:
         from nerf.refinement_fft_evaluation import prepare_options
         fft_eval_bootstrap = prepare_options(opt)
+
+    if opt.refine_uv_alternate_steps < 0 or (opt.refine_uv_alternate_steps and (
+            not opt.stage1_uv_joint or (opt.refine_uv_short_eval and not opt.refine_uv_alternation_compare) or
+            not 0 < opt.refine_uv_pre_steps < opt.refine_experiment_steps or
+            not math.isfinite(opt.refine_uv_alternate_lr) or opt.refine_uv_alternate_lr <= 0)):
+        parser.error('UV alternation requires joint UV training, positive LR, and both geometry/atlas and atlas-only steps')
 
     if (opt.stage1_short_compare and opt.refine_update_method == 'ppo' and not opt.refine_multiround_resume
             and os.path.isdir(opt.workspace) and os.listdir(opt.workspace)):
@@ -503,7 +526,10 @@ if __name__ == '__main__':
                     run_atlas_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap,
                                          started_at=atlas_started)
                 else:
-                    run_uv_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap)
+                    test_data = (NeRFDataset(opt, device=device, type='test').dataloader()._data
+                                 if opt.refine_uv_alternation_compare else None)
+                    run_uv_comparison(trainer, train_loader._data, valid_loader._data, fft_eval_bootstrap,
+                                      alternation_test_data=test_data)
                 raise SystemExit(0)
 
             if opt.refine_fft_short_eval:

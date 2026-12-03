@@ -470,3 +470,84 @@ initial metrics, final metrics by branch, and RL improvements over no-refine
 face additions, independent branch state hashes, identical training schedules,
 and training and end-to-end times. An out-of-memory error records the exact
 resolution and failing phase and retains previously completed results.
+
+#### Experimental UV relaxation after refinement
+
+The requested reference is *Joint UV Optimization and Texture Baking*.
+During implementation, requests to arXiv, Crossref, Semantic Scholar
+and other paper indexes were blocked by the network proxy. GitHub searches
+for the exact title did not identify a verifiable official repository.
+This repository therefore implements an adaptation of the requested
+symmetric Dirichlet objective, with paper and official optimizer verification
+pending.
+
+For RL training, add `--refine_uv_alternate_steps 3 --refine_uv_pre_steps 5
+--refine_uv_alternate_lr 0.0001` to a joint UV PPO round with at least six
+geometry/atlas steps. The pre count is part of the existing per-round
+step budget. The remaining steps optimize only the two atlas tensors.
+UV steps use separate Adam, do not advance the mesh/atlas scheduler, and
+use no validation or test pixels. The default of zero UV steps uses the
+existing training path. For checkpoint continuation, keep these settings.
+The round checkpoint reuses the existing geometry, UV, atlas, mesh Adam,
+scheduler, scaler and PPO state, together with the versioned alternation
+configuration and last round's stage diagnostics. UV Adam is scoped to one
+UV phase and discarded at its end. Resume restarts from the last complete
+round, so an interrupted individual phase is replayed.
+
+The UV objective takes the current 3D triangle edge matrix in an orthonormal
+local frame and scales it by the square root of total UV area divided by
+total 3D area. With (J) mapping local lengths to UVs, the per-face energy
+is `||J||²_F + ||J⁻¹||²_F`. The objective weights it by normalized 3D area
+and a multiplier between 1 and 5 from the mean finite training-view RGB
+Smooth L1 for that face. The multiplier, local 3D frame and atlas tensors
+are fixed throughout the UV phase. A face with zero error and a face with no
+observation both retain unit regularization, with separate diagnostic counts.
+The PPO reward and lineage formulas and the existing actor observations
+retain their current definitions.
+
+The solver pins every chart boundary and every UV copy of a seam vertex.
+It checks atlas bounds, each face's orientation against its pre-phase
+orientation, and nondegeneracy. A full CPU bounding-box sweep with a
+separating-axis test checks positive-area UV triangle overlap within and
+across charts. Exact edge/vertex contacts are allowed. This is a floating-point
+geometric check and does not measure texel padding or filter footprints.
+Baseline failures skip the UV phase. A rejected step restores coordinates
+and UV Adam moments, records the reason, and ends the UV phase. Large meshes
+can spend significant time in the all-face safety check. Charts lacking
+unpinned interior vertices will report zero attempts.
+
+The optional future actor-observation design is to append per-face
+log symmetric Dirichlet distortion, chart-boundary and seam-edge fractions,
+and a historical accepted UV step's same-face distortion delta and missing
+flag to the existing capacity graph. Historical values would be collected
+before the next decision, carry a round ID, and follow the parent mapping
+with an inherited-state flag after splits. A new feature, actor and critic
+version would be required. This implementation keeps these planned inputs
+out of sampling and replay.
+
+For the four-arm fixed comparison, use a matching original actor/bootstrap
+and pre-register a rectangle on one test view:
+
+```bash
+conda activate nerf2mesh39
+base=/home/cyh/projects/nerf2mesh
+source_dir=/home/cyh/projects/lego_uv_ppo_smoke_results
+root=$(mktemp -d /home/cyh/projects/lego_uv_alternation.XXXXXX)
+python main.py "$base/data/nerf_synthetic/lego" \
+  --refine_uv_alternation_compare \
+  --refine_fft_bootstrap "$source_dir/bootstrap_stage1.pt" \
+  --refine_multibranch_policy "$source_dir/trajectory.pt" \
+  --workspace "$root/workspace" --refine_experiment_output "$root/results" \
+  --refine_multibranch_rounds 3 --refine_experiment_steps 100 --refine_face_budget 750 \
+  --refine_uv_alternate_steps 3 --refine_uv_pre_steps 20 --refine_uv_alternate_lr 0.0001 \
+  --refine_uv_test_view 0 --refine_uv_test_crop 240 240 160 160
+```
+
+Set the crop coordinates for your dataset before running. Train and validation
+view selections follow the original short-evaluation settings. Every arm
+uses an identical ordered training schedule and the same geometry/atlas and
+atlas-only step counts. Only UV-on arms attempt UV Adam. Test RGB never
+feeds selection or reward. The report includes full-frame test PSNR and each
+arm saves the same target, rendered and absolute RGB error crops plus a final
+mesh/UV/optimizer checkpoint. Run this in a new output directory. Comparison
+is one-shot; trajectory training supports round-boundary continuation.

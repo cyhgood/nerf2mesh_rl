@@ -412,6 +412,26 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(partial['4']['status'], 'complete')
             self.assertEqual(partial['8']['status'], 'out_of_memory')
 
+            opt.refine_uv_alternation_compare = True
+            opt.refine_uv_alternate_steps, opt.refine_uv_pre_steps, opt.refine_uv_alternate_lr = 1, 1, 1e-4
+            opt.refine_uv_test_view, opt.refine_uv_test_crop = 1, [0, 0, 2, 2]
+            opt.refine_experiment_output = os.path.join(root, 'alternation')
+            alternation = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            branches = alternation['branches']
+            self.assertEqual(set(branches), {'fft_ppo', 'fft_ppo_uv', 'no_refine', 'no_refine_uv'})
+            self.assertTrue(all(branch['initial_state_sha256'] == branches['fft_ppo']['initial_state_sha256']
+                                for branch in branches.values()))
+            for name, branch in branches.items():
+                self.assertEqual(branch['final']['global_step'], 8)
+                self.assertEqual(branch['final']['uv_stage'] is not None, name.endswith('_uv'))
+                self.assertTrue(np.isfinite(branch['test']['psnr']))
+                final = torch.load(Path(opt.refine_experiment_output) / branch['checkpoint'], map_location='cpu')
+                self.assertEqual(final['bootstrap_sha256'], config['checkpoint_sha256'])
+                self.assertEqual(final['global_step'], 8)
+                self.assertEqual(final['mesh_scheduler']['last_epoch'], 8)
+                for path in branch['test']['images'].values():
+                    self.assertTrue((Path(opt.refine_experiment_output) / path).is_file())
+
     def test_detail_short_trajectory_replay_and_resume_version(self):
         from nerf.refinement_fft import FFT_ADJACENT_FEATURE_VERSION, FFT_ADJACENT_POLICY_VERSION, FFT_ADJACENT_CRITIC_VERSION
 
@@ -577,6 +597,42 @@ class UVPPOTest(unittest.TestCase):
                 self.assertEqual(item['transitions'][0]['faces_before'], 2)
                 self.assertEqual(item['final_global_step'], 30)
                 self.assertEqual(len(item['lineage_returns']), 3)
+
+    def test_alternating_round_resume_preserves_schedule(self):
+        with tempfile.TemporaryDirectory() as root:
+            ckpt, mesh = Path(root) / 'bootstrap', Path(root) / 'mesh'
+            for source in (ckpt, mesh):
+                source.write_text(source.name)
+            def make(name, rounds, resume=''):
+                output = Path(root) / name
+                output.mkdir()
+                obj = self.trainer(str(output), str(ckpt), str(mesh), resume, rounds=rounds)
+                obj.opt.refine_uv_alternate_steps = 1
+                obj.opt.refine_uv_pre_steps = 1
+                obj.opt.refine_uv_alternate_lr = 1e-4
+                return obj
+
+            dataset = Dataset()
+            torch.manual_seed(42)
+            full = make('full', 2)
+            refinement_multiround.run_multiround(full, dataset, dataset, [0], [1])
+            torch.manual_seed(42)
+            partial = make('partial', 1)
+            refinement_multiround.run_multiround(partial, dataset, dataset, [0], [1])
+            pending = str(Path(root) / 'partial' / 'trajectory.pt')
+            resumed = make('resumed', 1, pending)
+            refinement_multiround.run_multiround(resumed, dataset, dataset, [0], [1])
+            expected, actual = (torch.load(Path(root) / leg / 'trajectory.pt', map_location='cpu')
+                                for leg in ('full', 'resumed'))
+            for key in ('model', 'mesh_optimizer', 'mesh_scheduler', 'policy', 'generator_state'):
+                torch.testing.assert_close(actual[key], expected[key], atol=0, rtol=0)
+            self.assertEqual(actual['global_step'], 4)
+            # Last-round atlas-only work must not advance the vertex Adam step.
+            mesh_optimizer = actual['mesh_optimizer']
+            vertex_id, base_id, _ = mesh_optimizer['param_groups'][0]['params']
+            self.assertEqual(int(mesh_optimizer['state'][vertex_id]['step']), 2)
+            self.assertEqual(int(mesh_optimizer['state'][base_id]['step']), 4)
+            self.assertEqual(actual['config']['uv_alternation']['steps'], 1)
 
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:

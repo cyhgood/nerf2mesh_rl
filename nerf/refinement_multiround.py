@@ -630,12 +630,19 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_update_method', 'refine_ppo_clip', 'refine_ppo_epochs', 'refine_ppo_value_coef',
                         'refine_ppo_entropy_coef', 'refine_ppo_baseline', 'refine_ppo_init_actor', 'refine_ppo_init_critic',
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff', 'refine_fft_detail',
-                        'refine_uv_atlas_compare', 'refine_uv_perceptual_metrics',
+                        'refine_uv_atlas_compare', 'refine_uv_perceptual_metrics', 'refine_uv_alternate_steps',
+                        'refine_uv_pre_steps', 'refine_uv_alternate_lr', 'refine_uv_alternation_compare',
+                        'refine_uv_test_view', 'refine_uv_test_crop',
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if episode is not None:
         config['episode_id'] = episode['id']
+    alternate = getattr(opt, 'refine_uv_alternate_steps', 0)
+    if alternate:
+        from nerf.refinement_uv_alternation import UV_ALTERNATION_VERSION
+        config['uv_alternation'] = {'version': UV_ALTERNATION_VERSION, 'steps': alternate,
+                                    'pre_steps': opt.refine_uv_pre_steps, 'lr': opt.refine_uv_alternate_lr}
     carried_policy = episode['policy'] if episode is not None else None
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource
@@ -1107,7 +1114,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             candidate_mask[visible] = True
             refine_uv_transaction(model, trainer.optimizer, candidate_mask, candidate_order=visible,
                                   max_added_faces=opt.refine_face_budget, decision_fn=decisions,
-                                  validate_area=detail_window == CAPACITY_WINDOW)
+                                  validate_area=bool(alternate) or detail_window == CAPACITY_WINDOW)
         else:
             model.refine_and_decimate(export_mesh=False, candidate_order=visible,
                                       max_added_faces=opt.refine_face_budget, decision_fn=decisions)
@@ -1127,7 +1134,14 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             indices = training_indices(opt.seed, len(train_data.poses), trainer.global_step, trainer.global_step + round_train_steps)
         else:
             indices = np.random.RandomState(step_seed).choice(len(train_data.poses), round_train_steps).tolist()
-        if getattr(opt, 'stage1_uv_joint', False):
+        if alternate:
+            from nerf.refinement_uv_alternation import train_uv_alternating
+            training_losses = train_uv_alternating(trainer, train_data, indices, step_seed, True,
+                                                   selection_views, vertex_state, ema_beta)
+            # Time is reported in the comparison, not numerical resume state.
+            for key in ('seconds', 'stage_seconds'):
+                training_losses['uv'].pop(key)
+        elif getattr(opt, 'stage1_uv_joint', False):
             training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta, reset_optimizer=False)
         else:
             training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta)

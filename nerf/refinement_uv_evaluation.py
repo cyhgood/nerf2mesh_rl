@@ -13,7 +13,7 @@ from nerf.refinement_fft import CAPACITY_WINDOW, add_fft_features
 from nerf.refinement_gnn import RankedFFTFacePolicy, policy_graph_state
 from nerf.refinement_graph import build_face_graph
 from nerf.refinement_multibranch import _save_json, full_frame_metrics, load_trajectory_policy
-from nerf.refinement_multiround import _areas, _observe_silhouette
+from nerf.refinement_multiround import _areas, _observe_silhouette, _save
 from nerf.refinement_rl import file_sha256
 from nerf.stage1_topology_checkpoint import capture_topology
 from nerf.uv_refinement import capture_uv_state, refine_uv_transaction, restore_uv_bootstrap
@@ -121,7 +121,7 @@ def _refine(trainer, order, decisions, budget, vertex_state, validate_area=False
     return actual, event['considered_count'], result['optimizer_migration']
 
 
-def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=None):
+def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=None, alternation_test_data=None):
     started_run = time.perf_counter()
     opt, model = trainer.opt, trainer.model
     rounds, steps, budget = opt.refine_multibranch_rounds, opt.refine_experiment_steps, opt.refine_face_budget
@@ -133,6 +133,18 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         if (dataset.images is None or not views or len(set(views)) != len(views) or
                 any(not 0 <= i < len(dataset.poses) for i in views)):
             raise ValueError('UV evaluation requires unique training selection and validation views with ground truth')
+
+    alt_compare = getattr(opt, 'refine_uv_alternation_compare', False)
+    if alt_compare:
+        if (alternation_test_data is None or alternation_test_data.images is None or
+                not 0 <= opt.refine_uv_test_view < len(alternation_test_data.poses)):
+            raise ValueError('A valid fixed test view with ground truth is required')
+        x, y, w, h = opt.refine_uv_test_crop
+        test_geometry = alternation_test_data.collate([opt.refine_uv_test_view])
+        if min(x, y) < 0 or min(w, h) <= 0 or x + w > test_geometry['W'] or y + h > test_geometry['H']:
+            raise ValueError('Fixed test crop must lie inside the test view')
+        del test_geometry
+        from nerf.refinement_uv_alternation import train_uv_alternating
 
     bootstrap_hash, mesh_hash, policy_hash = map(file_sha256, (opt.refine_fft_bootstrap, opt.mesh, opt.refine_multibranch_policy))
     source_hash = bootstrap_hash if atlas_trial is None else atlas_trial['actor_bootstrap_sha256']
@@ -207,7 +219,18 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                                      lpips_vgg='mean per-view LPIPS VGG with inputs normalized from [0,1] to [-1,1]')
         report['metric_color_space'] = getattr(opt, 'color_space', 'srgb')
     opt.refine = False  # Only the explicit UV topology transaction may refine.
-    for method in ('fft_ppo', 'high_error', 'random', 'no_refine'):
+    groups = (('no_refine', 'no_refine', False), ('fft_ppo', 'fft_ppo', False),
+              ('no_refine_uv', 'no_refine', True), ('fft_ppo_uv', 'fft_ppo', True)) if alt_compare else (
+              ('fft_ppo', 'fft_ppo', False), ('high_error', 'high_error', False),
+              ('random', 'random', False), ('no_refine', 'no_refine', False))
+    if alt_compare:
+        report['uv_alternation'] = {'pre_steps': opt.refine_uv_pre_steps,
+                                    'uv_steps': opt.refine_uv_alternate_steps,
+                                    'atlas_only_steps': steps - opt.refine_uv_pre_steps,
+                                    'uv_lr': opt.refine_uv_alternate_lr,
+                                    'test_view': opt.refine_uv_test_view, 'test_crop_xywh': opt.refine_uv_test_crop,
+                                    'test_psnr': 'full-image white-composited RGB PSNR in configured color space'}
+    for group, method, enable_uv in groups:
         branch_started = time.perf_counter()
         restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
         initial = {key: _state_hash(value) for key, value in _live_state(trainer).items()}
@@ -222,8 +245,12 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                 not np.isfinite(vertex_state['ema']).all()):
             raise ValueError('UV bootstrap vertex EMA does not match its mesh')
         initial_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
-        initial_topology = _state_hash((model.triangles, model.uv_faces, model.uv_vertices))
-        if method == 'fft_ppo':
+        def topology_state():
+            return ((model.triangles, model.uv_faces) if enable_uv else
+                    (model.triangles, model.uv_faces, model.uv_vertices))
+
+        initial_topology = _state_hash(topology_state())
+        if 'initial_metrics' not in report:
             report['initial_metrics'], shapes, masks = evaluate()
         branch = {'initial_state_sha256': initial, 'initial_topology_sha256': initial_topology, 'rounds': []}
         for index, (indices, seed) in enumerate(zip(samples, step_seeds), start=1):
@@ -231,24 +258,31 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             if method != 'no_refine':
                 order, decisions, detail = _select(trainer, train_data, selection, method, policy, vertex_state, budget, rng)
                 actual, considered, migration = _refine(trainer, order, decisions, budget, vertex_state,
-                                                          validate_area=atlas_trial is not None or policy.detail_window == CAPACITY_WINDOW)
+                                                          validate_area=alt_compare or atlas_trial is not None or policy.detail_window == CAPACITY_WINDOW)
             before_offsets = model.vertices_offsets.detach().clone()
             current_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
             scheduler_epoch = scheduler.last_epoch
             if trainer.device.type == 'cuda':
                 torch.cuda.synchronize(trainer.device)
             started = time.perf_counter()
-            _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],
-                          reset_optimizer=False)
+            uv_record = None
+            if alt_compare:
+                phases = train_uv_alternating(trainer, train_data, indices, seed, enable_uv,
+                                              selection, vertex_state, policy.candidate_settings['ema_beta'])
+                uv_record = phases['uv']
+            else:
+                _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],
+                              reset_optimizer=False)
             if trainer.device.type == 'cuda':
                 torch.cuda.synchronize(trainer.device)
-            training_seconds = time.perf_counter() - started
+            optimization_seconds = time.perf_counter() - started
+            training_seconds = optimization_seconds - (uv_record['stage_seconds'] if uv_record else 0.)
             if ((trainer.optimizer, trainer.lr_scheduler, trainer.scaler) != (optimizer, scheduler, scaler) or
                     scheduler.last_epoch != scheduler_epoch + steps or
                     trainer.global_step != checkpoint['global_step'] + index * steps):
                 raise RuntimeError('UV training did not preserve optimizer and scheduler continuity')
             metrics, _, _ = evaluate(shapes, masks)
-            topology_hash = _state_hash((model.triangles, model.uv_faces, model.uv_vertices))
+            topology_hash = _state_hash(topology_state())
             if method == 'no_refine' and topology_hash != initial_topology:
                 raise RuntimeError('No-refine branch changed topology')
             branch['rounds'].append({
@@ -258,6 +292,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                 'detail_observation': detail, 'optimizer_migration': migration, 'scheduler_epoch': scheduler.last_epoch,
                 'learning_rates': [group['lr'] for group in optimizer.param_groups],
                 'topology_sha256': topology_hash, 'training_seconds': training_seconds,
+                'uv_stage': uv_record, 'optimization_seconds': optimization_seconds, 'uv_coordinates_sha256': _state_hash(model.uv_vertices),
                 'vertex_offset_update': _parameter_change(before_offsets, model.vertices_offsets),
                 'atlas_update': {name: _parameter_change(current_atlas[name], value)
                                  for name, value in model.uv_appearance.named_parameters()},
@@ -266,10 +301,20 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         branch['final'] = branch['rounds'][-1]
         branch['total_added_faces'] = sum(row['actual_added_faces'] for row in branch['rounds'])
         branch['total_training_seconds'] = sum(row['training_seconds'] for row in branch['rounds'])
+        if alt_compare:
+            branch['total_uv_seconds'] = sum(row['uv_stage']['stage_seconds']
+                                             for row in branch['rounds'] if row['uv_stage'])
         branch['atlas_update_from_bootstrap'] = {name: _parameter_change(initial_atlas[name], value)
                                                 for name, value in model.uv_appearance.named_parameters()}
         branch['elapsed_seconds'] = time.perf_counter() - branch_started
-        report['branches'][method] = branch
+        if alt_compare:
+            branch['test'] = _save_fixed_test(trainer, alternation_test_data, group)
+            branch['checkpoint'] = os.path.join(group, 'final_stage1.pt')
+            _save(os.path.join(output, branch['checkpoint']),
+                  dict(_live_state(trainer), stage=1, bootstrap_sha256=bootstrap_hash,
+                       policy_checkpoint_sha256=policy_hash, uv_alternation=report['uv_alternation'],
+                       rounds=branch['rounds']))
+        report['branches'][group] = branch
         trainer.log('[INFO] Joint UV evaluation branch {} completed'.format(method))
     report['policy_unchanged'] = _state_hash(policy.state_dict()) == actor_hash
     if not report['policy_unchanged']:
@@ -277,3 +322,26 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
     report['elapsed_seconds'] = time.perf_counter() - started_run
     _save_json(os.path.join(output, 'uv_short_evaluation.json'), report)
     return report
+
+
+def _save_fixed_test(trainer, dataset, group):
+    from PIL import Image
+
+    opt = trainer.opt
+    x, y, w, h = opt.refine_uv_test_crop
+    output = os.path.join(opt.refine_experiment_output, group)
+    os.mkdir(output)
+    result = {'view_id': opt.refine_uv_test_view, 'crop_xywh': opt.refine_uv_test_crop, 'images': {}}
+
+    def save(prediction, target):
+        prediction, target = prediction.float(), target.float()
+        mse = (prediction - target).square().mean().item()
+        result['psnr'] = -10 * float(np.log10(mse)) if mse else None
+        for name, rgb in (('target', target), ('render', prediction), ('absolute_error', (prediction - target).abs())):
+            crop = rgb[y:y+h, x:x+w].clamp(0, 1)
+            path = os.path.join(output, name + '.png')
+            Image.fromarray((crop * 255).round().byte().cpu().numpy()).save(path)
+            result['images'][name] = os.path.relpath(path, opt.refine_experiment_output)
+
+    _observe_silhouette(trainer, dataset, [opt.refine_uv_test_view], rgb_consumer=save)
+    return result
