@@ -787,3 +787,28 @@ feasibility guarantee. It does not implement the paper's IPC barrier.
 The full paper's Section 4.4 remained inaccessible through the execution
 environment's file and network limits, as recorded above. This is an
 adaptation of the requested solver rather than a claim of full reproduction.
+
+#### L-BFGS in a multi-round PPO trajectory
+
+Use the normal joint UV PPO bootstrap/resume command with
+`--refine_uv_solver lbfgs --refine_uv_alternate_steps 2
+--refine_uv_pre_steps 1 --refine_uv_alternate_lr 0.01` and a short
+round schedule, for example `--refine_multiround_rounds 3
+--refine_multiround_horizon 3 --refine_experiment_steps 2`. Each
+round selects faces, splits and inherits UVs, runs geometry/atlas steps,
+freezes training-view face weights for the L-BFGS UV phase, runs atlas-only
+steps, and then measures the local reward. The checkpoint stores each
+round's split event, parent map, line-search records and reward alongside
+the UV/mesh, optimizers, scheduler, scaler, actor, critic, PPO optimizer
+and RNG states.
+
+L-BFGS curvature history exists only during a single UV phase. A round
+checkpoint stores the resulting UVs and solver configuration, not that
+temporary history. Interruption within a phase restarts the round from the
+last checkpoint. If no candidate is accepted, the UV phase restores the
+pre-search state, records the failure, continues atlas-only training, and
+computes reward from that resulting state. If an earlier step was accepted
+within the phase, a later failed search preserves that last accepted state.
+Only candidate endpoints are checked; continuous collision feasibility is
+not guaranteed. Use a fresh output directory and the existing controlled
+stop/resume diagnostic to compare trajectories.

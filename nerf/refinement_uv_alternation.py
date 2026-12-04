@@ -163,6 +163,11 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
         record['seconds'] = time.perf_counter() - started
         return record
     weight = area * torch.as_tensor(weights, device=param.device)
+    if solver == 'lbfgs':
+        record['history_scope'] = 'one UV phase only; reset on next round or replay after interruption'
+        record['failed_search_behavior'] = ('restore pre-search UV and retain prior accepted steps; '
+                                            'continue atlas-only training and compute reward')
+
     optimizer = torch.optim.Adam([param], lr=lr)
 
     def losses():
@@ -379,6 +384,13 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
                 attempt['gradient_diagnostics']['distortion_dot_accepted_displacement'] = float((g_dist * delta).sum())
         current = attempt['candidate']
         record['accepted'] += 1
+    if solver == 'lbfgs' and record['accepted'] == 0:
+        with torch.no_grad():
+            param.copy_(torch.as_tensor(reference_uv, device=param.device, dtype=param.dtype))
+        current = initial
+        record['stage_status'] = 'no_accepted_update'
+    elif solver == 'lbfgs':
+        record['stage_status'] = 'updated'
     model.uv_vertices = param.detach()
     displacement = np.linalg.norm(model.uv_vertices.cpu().numpy() - reference_uv, axis=1)
     record['uv_displacement'] = {'changed_vertices': int(np.count_nonzero(displacement)),

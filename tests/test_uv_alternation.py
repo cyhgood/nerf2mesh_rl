@@ -249,3 +249,16 @@ def test_lbfgs_backtracking_accepts_safe_decrease_and_rolls_back_rejected_steps(
     assert len(rejected['line_search'][0]['candidates']) == 12
     assert all(row['reason'] == 'uv_triangle_overlap' for row in rejected['line_search'][0]['candidates'])
     torch.testing.assert_close(model.uv_vertices, initial, rtol=0, atol=0)
+
+
+def test_lbfgs_failed_later_search_keeps_prior_accepted_update():
+    model = fan()
+    baseline = fan()
+    one = relax_uv(baseline, [], 1, .01, solver='lbfgs')
+    assert one['accepted'] == 1
+    with mock.patch('nerf.refinement_uv_alternation.uv_safety_reason',
+                    side_effect=[None, None] + ['uv_triangle_overlap'] * 12):
+        result = relax_uv(model, [], 2, .01, solver='lbfgs')
+    assert result['accepted'] == 1 and result['rejected'] == 1
+    assert result['stage_status'] == 'updated'
+    torch.testing.assert_close(model.uv_vertices, baseline.uv_vertices, rtol=0, atol=0)

@@ -723,6 +723,71 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(int(mesh_optimizer['state'][base_id]['step']), 4)
             self.assertEqual(actual['config']['uv_alternation']['steps'], 1)
 
+    def test_lbfgs_ppo_trajectory_checkpoint_resume_and_rewards(self):
+        from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
+        from scripts.compare_uv_resume import compare_runs
+
+        class Dataset8(Dataset):
+            def collate(self, index):
+                return {'index': index[0], 'images': torch.ones(1, 64, 4), 'H': 8, 'W': 8}
+
+        with tempfile.TemporaryDirectory() as root:
+            stage0, mesh = Path(root) / 'stage0', Path(root) / 'mesh'
+            stage0.write_text('stage0')
+            mesh.write_text('mesh')
+            def make(output, resume='', stop=0):
+                obj = self.trainer(str(output), 'scratch', str(mesh), str(resume), rounds=3)
+                opt = obj.opt
+                opt.stage, opt.refine_mode, opt.bound, opt.ind_dim, opt.gui = 1, 'local', 1, 0, False
+                opt.refine_multiround, opt.stage0_checkpoint = True, str(stage0)
+                opt.refine_ppo_bootstrap_steps, opt.refine_multiround_horizon = 2, 3
+                opt.refine_selection_views, opt.refine_evaluation_views = [0], [1]
+                opt.refine_ppo_baseline = 'critic'
+                opt.refine_uv_alternate_steps, opt.refine_uv_pre_steps = 2, 1
+                opt.refine_uv_alternate_lr, opt.refine_uv_solver = .01, 'lbfgs'
+                opt.refine_stop_after_round = stop
+                obj.uv_joint_initialization = {'version': 'test'}
+                def evaluate(data):
+                    m = obj.model
+                    m.triangles_errors_id = (torch.arange(8).expand(8, 8) >= 4).long()
+                    m.refinement_alpha = torch.full((8, 8), .8)
+                    value = m.uv_appearance.base_logits.sigmoid().mean()
+                    return value.expand(8, 8, 3), None, torch.ones(8, 8, 3), None
+                obj.eval_step = evaluate
+                return obj
+
+            data = Dataset8()
+            source = Path(root) / 'source'
+            run_ppo_bootstrap(make(source, stop=1), data, data)
+            bootstrap = source / 'bootstrap_stage1.pt'
+            continuous, partial = Path(root) / 'continuous', Path(root) / 'partial'
+            run_ppo_bootstrap(make(continuous, bootstrap), data, data)
+            run_ppo_bootstrap(make(partial, bootstrap, stop=1), data, data)
+            checkpoint = torch.load(partial / 'trajectory.pt', map_location='cpu')
+            self.assertFalse(checkpoint['completed'])
+            for key in ('uv_state', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'policy',
+                        'policy_optimizer', 'ppo_critic', 'generator_state', 'ppo_rng_state', 'vertex_mapping'):
+                self.assertIn(key, checkpoint)
+            self.assertEqual(checkpoint['config']['uv_alternation']['solver'], 'lbfgs_backtracking_endpoint_v1')
+            run_ppo_bootstrap(make(partial, partial / 'trajectory.pt'), data, data)
+            result = compare_runs(str(continuous / 'trajectory.pt'), str(partial / 'trajectory.pt'))
+            self.assertTrue(result['match'], result['failures'])
+            final = torch.load(partial / 'trajectory.pt', map_location='cpu')
+            self.assertTrue(final['completed'])
+            self.assertTrue(final['ppo_history'][0]['epochs'])
+            self.assertGreater(final['ppo_history'][0]['batch']['valid_actor_samples'], 0)
+            self.assertEqual(len(final['transitions']), 3)
+            for transition in final['transitions']:
+                uv = transition['training_losses']['uv']
+                self.assertEqual(uv['solver'], 'lbfgs')
+                self.assertIn('one UV phase only', uv['history_scope'])
+                self.assertIn('candidate endpoints only', uv['feasibility'])
+                self.assertIn(uv['stage_status'], ('updated', 'no_accepted_update'))
+                self.assertEqual(uv['stage_status'] == 'updated', uv['accepted'] > 0)
+                self.assertEqual(len(transition['parent_face_id']), transition['faces_after'])
+                self.assertEqual(len(transition['reward']), transition['faces_before'])
+            self.assertEqual(final['uv_state']['uv_faces'].shape, final['triangles'].shape)
+
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:
             ckpt, mesh = os.path.join(root, 'bootstrap'), os.path.join(root, 'mesh')

@@ -1152,7 +1152,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                                    selection_views, vertex_state, ema_beta)
             # Time is reported in the comparison, not numerical resume state.
             for key in ('seconds', 'stage_seconds'):
-                training_losses['uv'].pop(key)
+                training_losses['uv'].pop(key, None)
         elif getattr(opt, 'stage1_uv_joint', False):
             training_losses = _train_branch(trainer, train_data, indices, step_seed, vertex_state, ema_beta, reset_optimizer=False)
         else:
