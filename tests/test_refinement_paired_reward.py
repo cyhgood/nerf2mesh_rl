@@ -1,6 +1,8 @@
 import unittest
+import random
 
 import numpy as np
+import torch
 
 from nerf.refinement_multiround import edge_costs
 from nerf.refinement_paired_reward import compare_fixed_regions, face_roles, paired_reward
@@ -34,6 +36,11 @@ class PairedRewardTest(unittest.TestCase):
         self.assertEqual(result['exclusions']['control_owner_mismatch'], 1)
         self.assertEqual(result['exclusions']['refined_parent_mismatch'], 1)
         self.assertEqual(result['exclusions']['detail_missing_or_nonfinite'], 1)
+        fixed = result['fixed_old_pixel_region']
+        np.testing.assert_array_equal(fixed['rgb']['count'], [2, 3])
+        np.testing.assert_array_equal(fixed['detail']['count'], [1, 3])
+        np.testing.assert_array_equal(fixed['coverage']['control_changed_face'], [0, 1])
+        np.testing.assert_array_equal(fixed['coverage']['refined_changed_parent'], [0, 1])
 
     def test_missing_is_not_zero_and_cost_charged_once(self):
         before = observation([0, 1], [0., 0.], [0., 0.], [1, 0])
@@ -58,6 +65,117 @@ class PairedRewardTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'same views'):
             compare_fixed_regions([row], [], [row], [0], 1)
 
+    def test_fixed_region_keeps_rgb_when_mesh_is_lost_but_marks_detail_missing(self):
+        before = observation([0, 0], [1., 1.], [.2, .2], [1, 1])
+        control = observation([0, 0], [.6, .7], [.1, .1], [1, 1])
+        refined = observation([-1, 0], [.9, .3], [0., .05], [0, 1])
+        result = compare_fixed_regions([before], [control], [refined], [0], 1)
+        fixed = result['fixed_old_pixel_region']
+        self.assertEqual(fixed['rgb']['count'][0], 2)
+        self.assertEqual(fixed['detail']['count'][0], 1)
+        self.assertEqual(fixed['coverage']['refined_uncovered'][0], 1)
+        self.assertEqual(fixed['coverage']['detail_missing'][0], 1)
+        self.assertEqual(result['rgb']['count'][0], 1)
+
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PairedTrajectoryTest(unittest.TestCase):
+    def test_five_step_control_and_ppo_resume(self):
+        import os
+        import tempfile
+        import types
+        from pathlib import Path
+        from test_uv_ppo_integration import UVPPOTest, Dataset
+        from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
+        from scripts.compare_uv_resume import Comparison
+
+        class Dataset8(Dataset):
+            def collate(self, index):
+                return {'index': index[0], 'images': torch.ones(1, 64, 4), 'H': 8, 'W': 8}
+
+        def bind(t):
+            def train_step(self, data):
+                m = self.model
+                scale = 1 + .01 * (float(torch.rand(())) + float(np.random.rand()) + random.random())
+                return None, None, (scale * (m.uv_appearance.base_logits.sigmoid() - .8).square().mean() +
+                                    (m.vertices_offsets - .1).square().mean() +
+                                    m.uv_appearance.direction_coefficients.square().mean())
+            def eval_step(self, data):
+                m = self.model
+                m.triangles_errors_id = (torch.arange(8).expand(8, 8) >= 4).long()
+                m.refinement_alpha = torch.ones(8, 8)
+                value = m.uv_appearance.base_logits.sigmoid().mean()
+                return value.expand(8, 8, 3), None, torch.ones(8, 8, 3), None
+            def post_train_step(self):
+                pass
+            for name, method in [('train_step', train_step), ('eval_step', eval_step), ('post_train_step', post_train_step)]:
+                setattr(t, name, types.MethodType(method, t))
+            return t
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); stage0 = root / 'stage0'; mesh = root / 'mesh'
+            stage0.write_text('stage0'); mesh.write_text('mesh')
+            def make(path, resume='', stop=0, enabled=True):
+                t = bind(UVPPOTest().trainer(str(path), 'scratch', str(mesh), str(resume), rounds=2))
+                o = t.opt
+                o.stage, o.refine_mode, o.bound, o.ind_dim, o.gui = 1, 'local', 1, 0, False
+                o.refine_multiround, o.stage0_checkpoint = True, str(stage0)
+                o.refine_ppo_bootstrap_steps, o.refine_multiround_horizon = 2, 2
+                o.refine_selection_views, o.refine_evaluation_views = [0], [1]
+                o.refine_ppo_baseline = 'critic'
+                o.refine_experiment_steps = 5
+                o.refine_fft_detail, o.refine_fft_detail_window = True, 'paired'
+                o.refine_paired_reward, o.refine_ppo_reward_source = enabled, 'paired' if enabled else 'original'
+                o.refine_multiround_detail_weight = .5 if enabled else 0.
+                o.refine_uv_alternate_steps, o.refine_uv_pre_steps = 1, 2
+                o.refine_uv_alternate_lr, o.refine_uv_solver = .01, 'lbfgs'
+                o.refine_stop_after_round = stop
+                o.refine_uv_resume_audit = bool(resume)
+                t.uv_joint_initialization = {'version': 'test'}
+                return t
+            data = Dataset8()
+            source = root / 'source'
+            run_ppo_bootstrap(make(source, stop=1), data, data)
+            bootstrap = source / 'bootstrap_stage1.pt'
+            full = root / 'full'; partial = root / 'partial'; original = root / 'original'
+            run_ppo_bootstrap(make(full, bootstrap), data, data)
+            run_ppo_bootstrap(make(partial, bootstrap, stop=1), data, data)
+            run_ppo_bootstrap(make(partial, partial / 'trajectory.pt'), data, data)
+            run_ppo_bootstrap(make(original, bootstrap, enabled=False), data, data)
+            a, b, c = [torch.load(p / 'trajectory.pt', map_location='cpu', weights_only=False)
+                       for p in (full, partial, original)]
+            self.assertEqual(a['global_step'], 12)
+            self.assertEqual(len(a['ppo_history']), 1)
+            for transition in a['transitions']:
+                p = transition['paired_reward_diagnostics']
+                np.testing.assert_allclose(transition['reward'], p['paired_reward'], equal_nan=True)
+                self.assertEqual(len(transition['training_indices']), 5)
+                self.assertEqual(int(transition['costs'].sum()), transition['event']['added_faces'])
+                self.assertIsNone(p['control']['cuda_peak_extra_bytes'])
+                self.assertGreaterEqual(p['control']['seconds'], 0.)
+                self.assertEqual(p['control']['training_losses']['uv']['solver'], 'lbfgs')
+                self.assertIn('fixed_old_pixel_region', p)
+                self.assertIn('common_owner_diagnostic', p)
+                self.assertGreater(p['valid_face_counts']['fixed_region_detail'], 0)
+            for key in ('model', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'policy', 'policy_optimizer'):
+                check = Comparison(0., 0.); check.group(key, a[key], b[key]); self.assertFalse(check.failures, check.failures)
+            # Control is isolated: changing only reward selection leaves geometry/atlas
+            # and random training order unchanged before the end-of-segment PPO update.
+            for key in ('model', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'generator_state', 'ppo_rng_state'):
+                check = Comparison(0., 0.); check.group(key, a[key], c[key]); self.assertFalse(check.failures, check.failures)
+            self.assertEqual([x['training_indices'] for x in a['transitions']], [x['training_indices'] for x in c['transitions']])
+            pre_a, pre_c = [torch.load(p / 'audit_round_0002.pt', map_location='cpu', weights_only=False)
+                            for p in (full, original)]
+            for key in ('policy', 'policy_optimizer', 'ppo_critic', 'generator_state', 'ppo_rng_state'):
+                check = Comparison(0., 0.); check.group(key, pre_a[key], pre_c[key]); self.assertFalse(check.failures, check.failures)
+            original_with_control = root / 'original_with_control'
+            trainer = make(original_with_control, bootstrap)
+            trainer.opt.refine_ppo_reward_source = 'original'
+            run_ppo_bootstrap(trainer, data, data)
+            original_state = torch.load(original_with_control / 'trajectory.pt', map_location='cpu', weights_only=False)
+            for transition in original_state['transitions']:
+                info = transition['paired_reward_diagnostics']
+                np.testing.assert_allclose(transition['reward'], info['original_reward'], equal_nan=True)

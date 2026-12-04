@@ -246,6 +246,22 @@ def _distribution(values):
 
 
 def reward_distributions(transition, weights, returns=None, face_ids=None):
+    if transition.get('reward_source') == 'paired':
+        valid = np.isfinite(transition['reward'])
+        if face_ids is not None:
+            selected = np.zeros(len(valid), dtype=bool)
+            selected[np.asarray(sorted(face_ids), dtype=np.int64)] = True
+            valid &= selected
+        components = transition['reward_components']
+        def values(name):
+            if name not in components:
+                return _distribution([])
+            component = components[name]
+            return _distribution(np.where(valid & component['valid'], component['weighted'], np.nan))
+        return {'source': 'paired_fixed_old_pixel_region', 'silhouette': _distribution([]),
+                'rgb': values('rgb'), 'detail': values('detail'), 'gradient': _distribution([]),
+                'face_cost': values('face_cost'), 'local_reward': _distribution(np.where(valid, transition['reward'], np.nan)),
+                'lineage_return': _distribution([] if returns is None else np.where(valid, returns, np.nan))}
     valid = ((transition['reward_pixels'] > 0) & np.isfinite(transition['reward']) &
              np.isfinite(transition['sil_before']) & np.isfinite(transition['sil_after']) &
              np.isfinite(transition['rgb_before']) & np.isfinite(transition['rgb_after']))
@@ -441,6 +457,20 @@ def _json_values(values):
     return [float(value) if np.isfinite(value) else None for value in values]
 
 
+def _json_reward_diagnostics(value):
+    if isinstance(value, dict):
+        return {str(k): _json_reward_diagnostics(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_reward_diagnostics(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_reward_diagnostics(value.tolist())
+    if isinstance(value, (np.integer, np.bool_)):
+        return value.item()
+    if isinstance(value, (float, np.floating)):
+        return float(value) if np.isfinite(value) else None
+    return value
+
+
 def _save(path, state):
     temp = path + '.tmp'
     torch.save(state, temp)
@@ -479,6 +509,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     action_mode = getattr(opt, 'refine_action_mode', 'bernoulli')
     update_method = getattr(opt, 'refine_update_method', 'policy_gradient')
     ppo_enabled = update_method == 'ppo'
+    paired_enabled = getattr(opt, 'refine_paired_reward', False) or getattr(opt, 'refine_ppo_reward_source', 'original') == 'paired'
+    reward_source = getattr(opt, 'refine_ppo_reward_source', 'original')
+    detail_weight = getattr(opt, 'refine_multiround_detail_weight', 0.)
     fft_mode = getattr(opt, 'refine_texture_observation', 'sobel') == 'fft'
     fft_cutoff = getattr(opt, 'refine_fft_cutoff', .08)
     fft_detail = getattr(opt, 'refine_fft_detail', False)
@@ -487,6 +520,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         raise ValueError('Alternate detail windows require FFT detail observations')
     if fft_detail and (not fft_mode or not getattr(opt, 'stage1_uv_joint', False)):
         raise ValueError('FFT detail observations require joint UV FFT PPO')
+    if (paired_enabled or detail_weight != 0) and (not ppo_enabled or not fft_detail or not getattr(opt, 'stage1_uv_joint', False)):
+        raise ValueError('Paired/detail rewards require UV FFT PPO with detail observations')
+    if not np.isfinite(detail_weight) or detail_weight < 0:
+        raise ValueError('Detail reward weight must be finite and nonnegative')
     critic_architecture = 'texture_face_value_gnn_budget_v1'
     if fft_detail:
         from nerf.refinement_fft import detail_versions
@@ -600,6 +637,13 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             config['fft_config']['source'] = 'training target FFT and current UV detail recovery error'
             if detail_window != 'same_face':
                 config['fft_config']['detail_window'] = detail_window
+    if paired_enabled or detail_weight != 0:
+        config['detail_paired_reward'] = {'version': 'fixed_old_face_paired_rgb_detail_v1',
+            'source': reward_source, 'detail_weight': detail_weight, 'paired_control': paired_enabled,
+            'fixed_region': 'old face pixel IDs; RGB uses finite losses even if face changes or disappears; detail requires valid values in all compared renders',
+            'common_owner': 'diagnostic only; old face must equal control face and parent of refined face',
+            'cost': 'actual added faces charged once to executing edge requester',
+            'interpretation': 'shared no-refinement control; simultaneous splits make face attribution approximate'}
     if ppo_enabled:
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
         critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
@@ -637,7 +681,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_uv_fallback_distortion_max_ratio', 'refine_uv_gradient_diagnostics',
                         'refine_uv_test_view', 'refine_uv_test_crop', 'refine_uv_repair_initial',
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
-                        'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
+                        'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit',
+                        'refine_paired_reward', 'refine_ppo_reward_source', 'refine_multiround_detail_weight'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if episode is not None:
         config['episode_id'] = episode['id']
@@ -1071,6 +1116,19 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                      if ppo_enabled else _observe(trainer, val_data, selection_views, texture=use_texture))
         selection_observation_seconds = time.perf_counter() - policy_start if short_comparison else 0.
         before = _observe_silhouette(trainer, train_data, reward_views, training_dataset=True, texture=observe_gradient_reward)
+        detail_enabled = paired_enabled or detail_weight != 0
+        def observe_detail(branch, dataset, views):
+            raw = _observe_silhouette(branch, dataset, views, training_dataset=True, fft_cutoff=fft_cutoff,
+                                      fft_detail=True, detail_window=detail_window)
+            return [{'face': x[0], 'rgb': x[1], 'detail': x[7], 'detail_valid': x[8]} for x in raw]
+        before_detail = observe_detail(trainer, train_data, reward_views) if detail_enabled else None
+        step_seed = (opt.seed + global_round) % (2 ** 32)
+        if short_comparison:
+            from nerf.stage1_short_comparison import training_indices
+            indices = training_indices(opt.seed, len(train_data.poses), trainer.global_step, trainer.global_step + round_train_steps)
+        else:
+            indices = np.random.RandomState(step_seed).choice(len(train_data.poses), round_train_steps).tolist()
+        control_detail = control_diagnostics = None
         evaluation_before = None if short_comparison else _observe_silhouette(trainer, val_data, evaluation_views)
         if short_comparison:
             policy_start = time.perf_counter()
@@ -1082,6 +1140,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                             texture_fraction=texture_fraction, texture_error_sum=texture_sum, texture_pixels=texture_pixels)
         model.triangles_errors = torch.tensor(sums, dtype=torch.float32, device=trainer.device)
         model.triangles_errors_cnt = torch.tensor(observations, dtype=torch.float32, device=trainer.device)
+        if paired_enabled:
+            from nerf.refinement_paired_reward import run_control
+            control_detail, control_diagnostics = run_control(trainer, train_data, indices, step_seed,
+                selection_views, reward_views, vertex_state, ema_beta, alternate, observe_detail)
         current_vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
         graph_files = None
         graph_state = None
@@ -1140,12 +1202,6 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         vertex_state['ema'], vertex_state['seen'], vertex_mapping = remap_vertex_ema(
             vertex_state['ema'], vertex_state['seen'], event, len(model.vertices))
         costs = edge_costs(event, count)
-        step_seed = (opt.seed + global_round) % (2 ** 32)
-        if short_comparison:
-            from nerf.stage1_short_comparison import training_indices
-            indices = training_indices(opt.seed, len(train_data.poses), trainer.global_step, trainer.global_step + round_train_steps)
-        else:
-            indices = np.random.RandomState(step_seed).choice(len(train_data.poses), round_train_steps).tolist()
         if alternate:
             from nerf.refinement_uv_alternation import train_uv_alternating
             training_losses = train_uv_alternating(trainer, train_data, indices, step_seed, True,
@@ -1190,6 +1246,40 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         rewards, reward_components = local_rewards(rgb_before, rgb_after, sil_before, sil_after, pixel_counts, costs, weights,
                                                    grad_counts, grad_before, grad_after, sil_counts=sil_counts,
                                                    return_details=True)
+        paired_info = None
+        if detail_enabled:
+            from nerf.refinement_paired_reward import compare_fixed_regions, paired_reward, face_roles
+            after_detail = observe_detail(trainer, train_data, reward_views)
+            original_regions = compare_fixed_regions(before_detail, before_detail, after_detail, parents, count)['fixed_old_pixel_region']
+            d = original_regions['detail']
+            valid = ~d['missing']
+            reward_components['detail'] = {'valid': valid, 'reason': np.where(valid, 0, 1).astype(np.uint8),
+                'raw': d['improvement'], 'weighted': d['improvement'] * detail_weight}
+            rewards = np.where(np.isfinite(rewards), rewards + np.where(valid, d['improvement'] * detail_weight, 0.),
+                               np.where(valid & (detail_weight > 0), d['improvement'] * detail_weight - weights[2] * costs, np.nan))
+            original_reward = rewards.copy()
+            original_components = copy.deepcopy(reward_components)
+            if paired_enabled:
+                paired_regions = compare_fixed_regions(before_detail, control_detail, after_detail, parents, count)
+                paired_values, paired_components = paired_reward(paired_regions['fixed_old_pixel_region'], costs,
+                                                                  weights[1], detail_weight, weights[2])
+                for component in paired_components.values():
+                    component['reason'] = np.where(component['valid'], 0, 1).astype(np.uint8)
+                paired_info = {'original_reward': original_reward, 'original_components': original_components,
+                               'original_detail_regions': original_regions, 'paired_reward': paired_values,
+                               'paired_components': paired_components, 'fixed_old_pixel_region': paired_regions['fixed_old_pixel_region'],
+                               'common_owner_diagnostic': {k: v for k, v in paired_regions.items() if k != 'fixed_old_pixel_region'},
+                               'face_roles': face_roles(event, count), 'control': control_diagnostics,
+                               'simultaneous_split_attribution': 'approximate; shared control differs in all selected faces'}
+                paired_info['valid_face_counts'] = {
+                    'original_detail': int((~original_regions['detail']['missing']).sum()),
+                    'fixed_region_rgb': int((~paired_regions['fixed_old_pixel_region']['rgb']['missing']).sum()),
+                    'fixed_region_detail': int((~paired_regions['fixed_old_pixel_region']['detail']['missing']).sum()),
+                    'common_owner_rgb': int((~paired_regions['rgb']['missing']).sum()),
+                    'common_owner_detail': int((~paired_regions['detail']['missing']).sum()),
+                    'paired_reward': int(np.isfinite(paired_values).sum())}
+                if reward_source == 'paired':
+                    rewards, reward_components = paired_values, paired_components
         reward_status = np.where(~reward_components['face_cost']['valid'], 2,
                                  np.where(np.isfinite(rewards), 0, 1)).astype(np.uint8)
         outcomes = edge_outcomes(event, count, pixel_counts, rgb_before, rgb_after,
@@ -1228,6 +1318,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                             'sil_before': sil_before, 'sil_after': sil_after, 'reward': rewards,
                             'grad_counts': grad_counts, 'grad_before': grad_before, 'grad_after': grad_after,
                             'reward_components': reward_components,
+                            **({'reward_source': reward_source} if detail_enabled else {}),
+                            **({'paired_reward_diagnostics': paired_info} if paired_info is not None else {}),
                             'reward_status': reward_status,
                             'edge_outcomes': outcomes,
                             'evaluation': evaluation})
@@ -1284,6 +1376,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                       'edge_outcomes': transition.get('edge_outcomes'),
                       'policy_loss': None, 'evaluation': transition['evaluation']}
             record.update(action_counts(transition))
+            if transition.get('paired_reward_diagnostics') is not None:
+                record['paired_reward_diagnostics'] = _json_reward_diagnostics(transition['paired_reward_diagnostics'])
             with open(os.path.join(opt.refine_experiment_output, 'round_{:04d}_pending.json'.format(transition['round'])), 'w') as output:
                 json.dump(record, output, indent=2, allow_nan=False)
         with open(os.path.join(opt.refine_experiment_output, 'metadata.json'), 'w') as output:
@@ -1393,6 +1487,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                   'reward_status_codes': transition.get('reward_status', np.where(np.isfinite(transition['reward']), 0, 1)).tolist(),
                   'local_reward': _json_values(transition['reward']), 'lineage_return': _json_values(values)}
         record.update(action_counts(transition))
+        if transition.get('paired_reward_diagnostics') is not None:
+            record['paired_reward_diagnostics'] = _json_reward_diagnostics(transition['paired_reward_diagnostics'])
         with open(os.path.join(opt.refine_experiment_output, 'round_{:04d}.json'.format(transition['round'])), 'w') as output:
             json.dump(record, output, indent=2, allow_nan=False)
     snapshot(True)

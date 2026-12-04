@@ -48,6 +48,12 @@ def compare_fixed_regions(before, control, refined, parents, face_count):
         raise ValueError('Invalid child to old-face mapping')
     counts = {key: np.zeros(face_count, np.int64) for key in ('rgb', 'detail')}
     sums = {key: np.zeros((2, face_count), np.float64) for key in counts}
+    fixed_counts = {key: np.zeros(face_count, np.int64) for key in counts}
+    fixed_sums = {key: np.zeros((3, face_count), np.float64) for key in counts}
+    coverage = {key: np.zeros(face_count, np.int64) for key in
+                ('old_pixels', 'control_changed_face', 'refined_changed_parent',
+                 'control_uncovered', 'refined_uncovered', 'rgb_nonfinite', 'detail_missing',
+                 'detail_missing_before', 'detail_missing_control', 'detail_missing_refined')}
     exclusions = {'pixels': 0, 'invalid_old_face': 0, 'control_owner_mismatch': 0,
                   'refined_parent_mismatch': 0, 'rgb_nonfinite': 0,
                   'detail_missing_or_nonfinite': 0}
@@ -69,6 +75,8 @@ def compare_fixed_regions(before, control, refined, parents, face_count):
             raise ValueError('Paired images do not have matching pixel counts')
         first, other, child = arrays
         old, baseline, new = first['face'], other['face'], child['face']
+        if np.any(baseline >= face_count) or np.any(new >= len(parents)):
+            raise ValueError('Rendered face index outside branch topology')
         old_valid = (old >= 0) & (old < face_count)
         control_match = baseline == old
         child_valid = (new >= 0) & (new < len(parents))
@@ -80,6 +88,27 @@ def compare_fixed_regions(before, control, refined, parents, face_count):
         detail_valid = common.copy()
         for item in arrays:
             detail_valid &= item['detail_valid'].astype(bool) & np.isfinite(item['detail'])
+        fixed_rgb = old_valid.copy()
+        fixed_detail = old_valid.copy()
+        for item in arrays:
+            fixed_rgb &= np.isfinite(item['rgb'])
+            fixed_detail &= item['detail_valid'] & np.isfinite(item['detail'])
+        for key, mask in (('old_pixels', old_valid),
+                          ('control_changed_face', old_valid & (baseline >= 0) & ~control_match),
+                          ('refined_changed_parent', old_valid & child_valid & ~child_match),
+                          ('control_uncovered', old_valid & (baseline < 0)),
+                          ('refined_uncovered', old_valid & (new < 0)),
+                          ('rgb_nonfinite', old_valid & ~fixed_rgb),
+                          ('detail_missing', old_valid & ~fixed_detail),
+                          ('detail_missing_before', old_valid & ~(first['detail_valid'] & np.isfinite(first['detail']))),
+                          ('detail_missing_control', old_valid & ~(other['detail_valid'] & np.isfinite(other['detail']))),
+                          ('detail_missing_refined', old_valid & ~(child['detail_valid'] & np.isfinite(child['detail'])))):
+            coverage[key] += np.bincount(old[mask].astype(np.int64), minlength=face_count)
+        for key, mask in (('rgb', fixed_rgb), ('detail', fixed_detail)):
+            ids = old[mask].astype(np.int64)
+            fixed_counts[key] += np.bincount(ids, minlength=face_count)
+            for i, obs in enumerate(arrays):
+                fixed_sums[key][i] += np.bincount(ids, weights=obs[key][mask], minlength=face_count)
         exclusions['pixels'] += len(old)
         exclusions['invalid_old_face'] += int((~old_valid).sum())
         exclusions['control_owner_mismatch'] += int((old_valid & ~control_match).sum())
@@ -98,6 +127,15 @@ def compare_fixed_regions(before, control, refined, parents, face_count):
         np.divide(sums[key], counts[key][None, :], out=means, where=counts[key][None, :] > 0)
         result[key] = {'count': counts[key], 'control': means[0], 'refined': means[1],
                        'improvement': means[0] - means[1], 'missing': counts[key] == 0}
+    fixed = {'coverage': coverage, 'exclusions_overlap': True}
+    for key in fixed_counts:
+        means = np.full((3, face_count), np.nan)
+        np.divide(fixed_sums[key], fixed_counts[key][None, :], out=means,
+                  where=fixed_counts[key][None, :] > 0)
+        fixed[key] = {'count': fixed_counts[key], 'before': means[0], 'control': means[1],
+                      'refined': means[2], 'improvement': means[1] - means[2],
+                      'missing': fixed_counts[key] == 0}
+    result['fixed_old_pixel_region'] = fixed
     return result
 
 
@@ -126,3 +164,79 @@ def paired_reward(regions, costs, rgb_weight, detail_weight, cost_weight):
                                'raw': costs.copy(), 'weighted': -cost_weight * costs}
     result -= cost_weight * costs
     return np.where(observed, result, np.nan), components
+
+
+def run_control(trainer, dataset, indices, seed, selection_views, reward_views, vertex_state, ema_beta, alternate, observe):
+    """Run a disposable UV control with cloned training state and restored RNGs.
+
+    The raster context is shared sequentially, not copied. Trainer entry points
+    must be class methods bound to the copied trainer, never closures over the
+    live model. A copy failure aborts rather than falling back to live state.
+    """
+    import copy
+    import random
+    import time
+    import types
+    import torch
+    from nerf.refinement_experiment import _train_branch
+    from nerf.refinement_uv_alternation import train_uv_alternating
+
+    random_state = random.getstate(), np.random.get_state(), torch.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    started = time.perf_counter()
+    device = trainer.device
+    is_cuda = torch.device(device).type == 'cuda'
+    if is_cuda:
+        torch.cuda.synchronize(device)
+        allocated_before = torch.cuda.memory_allocated(device)
+        # Reset only PyTorch's diagnostic high-water mark, not model state.
+        torch.cuda.reset_peak_memory_stats(device)
+    else:
+        allocated_before = None
+    try:
+        for name in ('train_step', 'eval_step', 'post_train_step'):
+            method = getattr(trainer, name)
+            if getattr(method, '__self__', None) is not trainer or getattr(method.__func__, '__closure__', None):
+                raise ValueError('Paired control requires trainer class-bound {} for isolation'.format(name))
+        memo = {}
+        context = getattr(trainer.model, 'glctx', None)
+        if context is not None:
+            memo[id(context)] = context
+        model, optimizer, scheduler, scaler = copy.deepcopy(
+            (trainer.model, trainer.optimizer, trainer.lr_scheduler, trainer.scaler), memo)
+        branch = copy.copy(trainer)
+        for name in ('train_step', 'eval_step', 'post_train_step'):
+            setattr(branch, name, types.MethodType(getattr(trainer, name).__func__, branch))
+        branch.model, branch.optimizer, branch.lr_scheduler, branch.scaler = model, optimizer, scheduler, scaler
+        for name in ('criterion', 'criterion_lpips', 'stage1_depth_source'):
+            if hasattr(trainer, name):
+                setattr(branch, name, copy.deepcopy(getattr(trainer, name), memo))
+        if getattr(scheduler, 'optimizer', None) is not optimizer:
+            raise RuntimeError('Paired control scheduler does not reference its cloned optimizer')
+        branch.opt = copy.deepcopy(trainer.opt)
+        # Avoid an independently copied model option object.
+        if hasattr(model, 'opt'):
+            model.opt = branch.opt
+        if {id(p) for g in optimizer.param_groups for p in g['params']} & {id(p) for p in trainer.model.parameters()}:
+            raise RuntimeError('Paired control optimizer shares live parameters')
+        local_vertex = {k: np.asarray(v).copy() for k, v in vertex_state.items()}
+        if alternate:
+            losses = train_uv_alternating(branch, dataset, indices, seed, True,
+                                          selection_views, local_vertex, ema_beta)
+        else:
+            losses = _train_branch(branch, dataset, indices, seed, local_vertex, ema_beta, reset_optimizer=False)
+        observations = observe(branch, dataset, reward_views)
+        if is_cuda:
+            torch.cuda.synchronize(device)
+            peak = int(torch.cuda.max_memory_allocated(device))
+            peak_extra = max(0, peak - allocated_before)
+        else:
+            peak_extra = None
+        return observations, {'seconds': time.perf_counter() - started,
+                              'cuda_peak_extra_bytes': peak_extra,
+                              'cuda_peak_definition': 'peak allocated bytes above pre-control allocation; null on CPU',
+                              'training_losses': losses}
+    finally:
+        random.setstate(random_state[0]); np.random.set_state(random_state[1]); torch.set_rng_state(random_state[2])
+        if cuda_state is not None:
+            torch.cuda.set_rng_state_all(cuda_state)
