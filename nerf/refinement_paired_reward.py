@@ -169,9 +169,10 @@ def paired_reward(regions, costs, rgb_weight, detail_weight, cost_weight):
 def run_control(trainer, dataset, indices, seed, selection_views, reward_views, vertex_state, ema_beta, alternate, observe):
     """Run a disposable UV control with cloned training state and restored RNGs.
 
-    The raster context is shared sequentially, not copied. Trainer entry points
-    must be class methods bound to the copied trainer, never closures over the
-    live model. A copy failure aborts rather than falling back to live state.
+    The raster context is shared sequentially, not copied. A minimal disposable
+    context, rather than a shallow Trainer copy, owns only cloned training
+    objects. Trainer methods must not close over the live model. A copy failure
+    aborts rather than falling back to live state.
     """
     import copy
     import random
@@ -189,8 +190,7 @@ def run_control(trainer, dataset, indices, seed, selection_views, reward_views, 
     if is_cuda:
         torch.cuda.synchronize(device)
         allocated_before = torch.cuda.memory_allocated(device)
-        # Reset only PyTorch's diagnostic high-water mark, not model state.
-        torch.cuda.reset_peak_memory_stats(device)
+        historical_peak = torch.cuda.max_memory_allocated(device)
     else:
         allocated_before = None
     try:
@@ -204,10 +204,15 @@ def run_control(trainer, dataset, indices, seed, selection_views, reward_views, 
             memo[id(context)] = context
         model, optimizer, scheduler, scaler = copy.deepcopy(
             (trainer.model, trainer.optimizer, trainer.lr_scheduler, trainer.scaler), memo)
-        branch = copy.copy(trainer)
+        # Do not copy Trainer: its destructor owns log_ptr, and other resources
+        # such as writers, EMA and metrics must not be shared with this branch.
+        # Only the fields used by the Stage 1 step/observation paths are copied.
+        messages = []
+        branch = types.SimpleNamespace(model=model, optimizer=optimizer, lr_scheduler=scheduler,
+                                       scaler=scaler, device=trainer.device, global_step=trainer.global_step,
+                                       log=lambda *args, **kwargs: messages.append(' '.join(map(str, args))))
         for name in ('train_step', 'eval_step', 'post_train_step'):
             setattr(branch, name, types.MethodType(getattr(trainer, name).__func__, branch))
-        branch.model, branch.optimizer, branch.lr_scheduler, branch.scaler = model, optimizer, scheduler, scaler
         for name in ('criterion', 'criterion_lpips', 'stage1_depth_source'):
             if hasattr(trainer, name):
                 setattr(branch, name, copy.deepcopy(getattr(trainer, name), memo))
@@ -229,13 +234,17 @@ def run_control(trainer, dataset, indices, seed, selection_views, reward_views, 
         if is_cuda:
             torch.cuda.synchronize(device)
             peak = int(torch.cuda.max_memory_allocated(device))
-            peak_extra = max(0, peak - allocated_before)
+            # Do not reset the process-wide high-water mark: that would alter
+            # the live trainer's metrics. A new high-water mark identifies the
+            # control peak; otherwise it cannot be measured from this counter.
+            peak_extra = max(0, peak - allocated_before) if peak > historical_peak else None
         else:
             peak_extra = None
         return observations, {'seconds': time.perf_counter() - started,
                               'cuda_peak_extra_bytes': peak_extra,
-                              'cuda_peak_definition': 'peak allocated bytes above pre-control allocation; null on CPU',
-                              'training_losses': losses}
+                              'cuda_peak_definition': ('peak allocated bytes above pre-control allocation when it exceeds the '
+                                                       'previous process high-water mark; otherwise unknown (null), including CPU'),
+                              'training_losses': losses, 'messages': messages}
     finally:
         random.setstate(random_state[0]); np.random.set_state(random_state[1]); torch.set_rng_state(random_state[2])
         if cuda_state is not None:

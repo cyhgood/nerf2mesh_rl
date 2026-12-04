@@ -1,11 +1,25 @@
 import unittest
 import random
+import gc
+import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 
 from nerf.refinement_multiround import edge_costs
 from nerf.refinement_paired_reward import compare_fixed_regions, face_roles, paired_reward
+
+
+class OwningTrainer(SimpleNamespace):
+    """Exercise the real Trainer's log ownership and destructor contract."""
+    def log(self, *args, **kwargs):
+        print(*args, file=self.log_ptr, **kwargs)
+        self.log_ptr.flush()
+
+    def __del__(self):
+        if getattr(self, 'log_ptr', None):
+            self.log_ptr.close()
 
 
 def observation(faces, rgb, detail, valid):
@@ -97,6 +111,10 @@ class PairedTrajectoryTest(unittest.TestCase):
                 return {'index': index[0], 'images': torch.ones(1, 64, 4), 'H': 8, 'W': 8}
 
         def bind(t):
+            fields = vars(t).copy()
+            fields.pop('log', None)
+            t = OwningTrainer(**fields)
+            t.log_ptr = tempfile.TemporaryFile(mode='w+')
             def train_step(self, data):
                 m = self.model
                 scale = 1 + .01 * (float(torch.rand(())) + float(np.random.rand()) + random.random())
@@ -141,7 +159,46 @@ class PairedTrajectoryTest(unittest.TestCase):
             run_ppo_bootstrap(make(source, stop=1), data, data)
             bootstrap = source / 'bootstrap_stage1.pt'
             full = root / 'full'; partial = root / 'partial'; original = root / 'original'
-            run_ppo_bootstrap(make(full, bootstrap), data, data)
+            full_trainer = make(full, bootstrap)
+            run_ppo_bootstrap(full_trainer, data, data)
+            gc.collect()
+            self.assertFalse(full_trainer.log_ptr.closed)
+            full_trainer.log('writable after multiple control branches')
+            from nerf.refinement_paired_reward import run_control
+            import copy
+            import io
+            import weakref
+            writer = full_trainer.writer = io.StringIO()
+            full_trainer.ema = {'sentinel': [42]}
+            saved = copy.deepcopy((full_trainer.model.state_dict(), full_trainer.optimizer.state_dict(),
+                                   full_trainer.lr_scheduler.state_dict(), full_trainer.scaler.state_dict()))
+            rng = random.getstate(), np.random.get_state(), torch.get_rng_state().clone()
+            captured = []
+            def failing_observation(branch, dataset, views):
+                self.assertFalse(hasattr(branch, 'log_ptr'))
+                self.assertFalse(hasattr(branch, 'writer'))
+                self.assertFalse(hasattr(branch, 'ema'))
+                captured.append(weakref.ref(branch.model))
+                raise RuntimeError('simulated observation failure')
+            state = {'ema': np.zeros(len(full_trainer.model.vertices)),
+                     'seen': np.zeros(len(full_trainer.model.vertices), dtype=bool)}
+            with self.assertRaisesRegex(RuntimeError, 'simulated observation failure'):
+                run_control(full_trainer, data, [0], 1, [0], [0], state, .9, 0, failing_observation)
+            gc.collect()
+            self.assertIsNone(captured[0]())
+            self.assertFalse(full_trainer.log_ptr.closed)
+            full_trainer.log('writable after failed control')
+            self.assertFalse(writer.closed)
+            self.assertEqual(full_trainer.ema, {'sentinel': [42]})
+            self.assertEqual(rng[0], random.getstate())
+            self.assertEqual(rng[1][0], np.random.get_state()[0])
+            np.testing.assert_array_equal(rng[1][1], np.random.get_state()[1])
+            self.assertEqual(rng[1][2:], np.random.get_state()[2:])
+            torch.testing.assert_close(rng[2], torch.get_rng_state(), atol=0, rtol=0)
+            current = (full_trainer.model.state_dict(), full_trainer.optimizer.state_dict(),
+                       full_trainer.lr_scheduler.state_dict(), full_trainer.scaler.state_dict())
+            state_check = Comparison(0., 0.); state_check.group('live_state', saved, current)
+            self.assertFalse(state_check.failures, state_check.failures)
             run_ppo_bootstrap(make(partial, bootstrap, stop=1), data, data)
             run_ppo_bootstrap(make(partial, partial / 'trajectory.pt'), data, data)
             run_ppo_bootstrap(make(original, bootstrap, enabled=False), data, data)
