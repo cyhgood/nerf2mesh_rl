@@ -127,3 +127,39 @@ def test_rgb_failure_during_candidate_render_restores_uv_and_adam():
     assert result['reasons'] == {'rgb_uv_runtime_error': 1}
     assert rollback.call_args.args[1]['state'] == {}
     torch.testing.assert_close(model.uv_vertices, before, atol=0, rtol=0)
+
+
+def test_gradient_diagnostics_does_not_change_step_or_rng():
+    def objective(uv):
+        return (uv[4] - torch.tensor([.6, .7])).square().sum()
+
+    observations = [(np.array([0, 1]), np.array([.1, .2]))]
+    models = [fan(), fan()]
+    torch.manual_seed(101)
+    before = torch.get_rng_state().clone()
+    plain = relax_uv(models[0], observations, 2, .005, rgb_loss=objective, distortion_weight=.01)
+    after_plain = torch.get_rng_state().clone()
+    torch.set_rng_state(before)
+    diagnosed = relax_uv(models[1], observations, 2, .005, rgb_loss=objective,
+                         distortion_weight=.01, gradient_diagnostics=True)
+    torch.testing.assert_close(models[0].uv_vertices, models[1].uv_vertices, rtol=0, atol=0)
+    torch.testing.assert_close(torch.get_rng_state(), after_plain, rtol=0, atol=0)
+    assert plain['loss_after'] == diagnosed['loss_after']
+    for step in diagnosed['attempt_losses']:
+        gradient = step['gradient_diagnostics']
+        assert gradient['finite'] and gradient['movable_vertices'] == 1
+        assert gradient['rgb_l2'] > 0 and gradient['weighted_distortion_l2'] > 0
+        assert -1 <= gradient['cosine'] <= 1
+        assert np.isfinite(gradient['rgb_dot_accepted_displacement'])
+        assert np.isfinite(gradient['distortion_dot_accepted_displacement'])
+
+
+def test_rejected_gradient_step_has_no_accepted_displacement():
+    model = fan()
+    with mock.patch('nerf.refinement_uv_alternation.uv_safety_reason', side_effect=[None, 'uv_triangle_overlap']):
+        result = relax_uv(model, [], 1, .005, rgb_loss=lambda uv: (uv[4] - .7).square().sum(),
+                          distortion_weight=.01, gradient_diagnostics=True)
+    diagnostic = result['attempt_losses'][0]['gradient_diagnostics']
+    assert result['rejected'] == 1
+    assert diagnostic['rgb_dot_accepted_displacement'] is None
+    assert diagnostic['distortion_dot_accepted_displacement'] is None

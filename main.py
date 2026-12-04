@@ -212,6 +212,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_uv_alternate_lr', type=float, default=1e-4)
     parser.add_argument('--refine_uv_objective', choices=('distortion', 'rgb_distortion'), default='distortion')
     parser.add_argument('--refine_uv_distortion_weight', type=float, default=.01)
+    parser.add_argument('--refine_uv_gradient_diagnostics', action='store_true',
+                        help='record RGB and weighted distortion UV gradient interactions')
     parser.add_argument('--refine_uv_rgb_compare', action='store_true',
                         help='compare UV-off, distortion and RGB-distortion controls on a repaired bootstrap')
     parser.add_argument('--refine_uv_alternation_compare', action='store_true',

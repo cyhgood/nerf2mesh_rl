@@ -700,3 +700,17 @@ and test PSNR. Positive values in `quality_gain_vs_rl_no_uv` are held-out
 quality gains over the RL UV-off arm. The fixed test crop in each arm
 uses the same predeclared coordinates. An arm with zero accepted updates
 still gets a report and is marked as a failed UV experiment.
+
+For the RGB-driven four-arm short comparison, add
+`--refine_uv_gradient_diagnostics --refine_experiment_steps 20
+--refine_face_budget 64` and retain the predeclared test view and crop.
+Under each RGB UV stage, `attempt_losses[].gradient_diagnostics` reports
+the number of movable vertices, finite status and nonzero component counts,
+RGB and weighted-distortion L2 norms, distortion/RGB norm ratio and cosine.
+A negative cosine indicates opposing gradient directions. The two
+`*_dot_accepted_displacement` values use the actual accepted UV displacement
+from that attempt. They are null for rejected steps or undefined gradients.
+Zero norms produce a null ratio or cosine. The same attempt records before
+and candidate losses; stage `loss_before` and `loss_after` summarize
+accepted states. Each branch's `test.images` contains the relative paths
+for the shared target, rendered and absolute-error crops.

@@ -110,7 +110,7 @@ def _reference(vertices, faces, uv_det):
     return torch.linalg.inv(local * scale), cross / cross.sum()
 
 
-def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1.):
+def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1., gradient_diagnostics=False):
     """Optimize only UV coordinates using frozen training-view RGB weights."""
     started = time.perf_counter()
     reference_uv = model.uv_vertices.detach().cpu().numpy().astype(np.float64)
@@ -199,6 +199,24 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
                     attempt['rgb_gradient_max_abs'] = gradient[~fixed].abs().max().item()
                     if attempt['rgb_gradient_max_abs'] == 0:
                         reason = 'zero_rgb_uv_gradient'
+            if gradient_diagnostics and rgb_loss and gradient is not None:
+                dist_gradient = torch.autograd.grad(terms[2], param, retain_graph=True, allow_unused=True)[0]
+                if dist_gradient is not None:
+                    g_rgb = gradient.detach()[~fixed].double()
+                    g_dist = dist_gradient.detach()[~fixed].double()
+                    finite = bool(torch.isfinite(g_rgb).all() and torch.isfinite(g_dist).all())
+                    rgb_norm = float(torch.linalg.vector_norm(g_rgb)) if finite else None
+                    dist_norm = float(torch.linalg.vector_norm(g_dist)) if finite else None
+                    cosine = float((g_rgb * g_dist).sum() / (rgb_norm * dist_norm)) if finite and rgb_norm and dist_norm else None
+                    attempt['gradient_diagnostics'] = {
+                        'movable_vertices': int((~fixed).sum()), 'finite': finite,
+                        'rgb_nonzero_values': int(torch.count_nonzero(g_rgb)),
+                        'distortion_nonzero_values': int(torch.count_nonzero(g_dist)),
+                        'rgb_l2': rgb_norm, 'weighted_distortion_l2': dist_norm,
+                        'distortion_over_rgb_norm': dist_norm / rgb_norm if finite and rgb_norm else None,
+                        'cosine': cosine, 'rgb_dot_accepted_displacement': None,
+                        'distortion_dot_accepted_displacement': None,
+                    }
             if reason is None:
                 terms[-1].backward()
                 with torch.no_grad():
@@ -226,6 +244,11 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
             record['rejected'] += 1
             record['reasons'][reason] = record['reasons'].get(reason, 0) + 1
             break
+        if 'gradient_diagnostics' in attempt:
+            delta = (param.detach() - before)[~fixed].double()
+            if attempt['gradient_diagnostics']['finite']:
+                attempt['gradient_diagnostics']['rgb_dot_accepted_displacement'] = float((g_rgb * delta).sum())
+                attempt['gradient_diagnostics']['distortion_dot_accepted_displacement'] = float((g_dist * delta).sum())
         current = attempt['candidate']
         record['accepted'] += 1
     model.uv_vertices = param.detach()
@@ -306,7 +329,8 @@ def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex
                     uv_record = relax_uv(model, observations, trainer.opt.refine_uv_alternate_steps,
                                          trainer.opt.refine_uv_alternate_lr,
                                          rgb_loss=_rgb_objective(trainer, dataset, views),
-                                         distortion_weight=trainer.opt.refine_uv_distortion_weight)
+                                         distortion_weight=trainer.opt.refine_uv_distortion_weight,
+                                         gradient_diagnostics=getattr(trainer.opt, 'refine_uv_gradient_diagnostics', False))
                 except RuntimeError as error:
                     uv_record = {'objective_mode': objective, 'attempted': 0, 'accepted': 0, 'rejected': 0,
                                  'reasons': {}, 'skipped': 'rgb_uv_runtime_error', 'error': str(error),
