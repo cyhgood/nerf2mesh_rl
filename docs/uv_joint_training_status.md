@@ -734,3 +734,28 @@ and restores UVs and temporary Adam state. The tolerance is never adjusted.
 Losses, attempted and accepted steps, displacement, held-out metrics and test
 images are retained in the existing report. A UV-on arm with no accepted
 updates is recorded in `uv_update_failures` and the command exits with an error.
+
+#### RGB fallback direction
+
+Add `--refine_uv_rgb_fallback --refine_uv_rgb_nonincrease
+--refine_uv_fallback_distortion_max_ratio 1.01` to the existing RGB short
+comparison. This adds a fallback arm while retaining the other arms and
+the shared repaired bootstrap. Use one round, 20 optimization steps, a
+64-face budget and two UV attempts for the short setting.
+
+When a safe, objective-decreasing joint candidate fails only the RGB
+nonincrease check, restore the UV coordinates and Adam state, then try
+one step along the normalized negative training RGB gradient with length
+`--refine_uv_alternate_lr`. It must pass the same UV safety checks,
+strictly reduce RGB loss, and keep the raw weighted distortion energy at
+or below 1.01 times the energy at the start of that UV phase. The ratio
+is configurable and must be at least one. This bound is anchored to the
+initial phase state so it cannot compound across accepted fallback steps.
+The fallback can increase the combined objective within that bound.
+
+The joint rejection and fallback are counted separately. Each attempt's
+`fallback` field includes its before/candidate losses, distortion limit
+and rejection reason. An accepted fallback retains the restored Adam
+state. Existing validation metrics, fixed-view PSNR and crop paths are
+reported for the new arm. No acceptable candidate leaves the UV state
+unchanged and is reported as a failed UV update.

@@ -282,6 +282,9 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         if getattr(opt, 'refine_uv_rgb_nonincrease', False):
             groups += (('fft_ppo_rgb_constrained_uv', 'fft_ppo', True),)
             report['uv_alternation']['rgb_nonincrease_tolerance'] = opt.refine_uv_rgb_tolerance
+            if getattr(opt, 'refine_uv_rgb_fallback', False):
+                groups += (('fft_ppo_rgb_fallback_uv', 'fft_ppo', True),)
+                report['uv_alternation']['fallback_distortion_max_ratio'] = opt.refine_uv_fallback_distortion_max_ratio
         report['uv_alternation']['rgb_distortion_weight'] = opt.refine_uv_distortion_weight
     for group, method, enable_uv in groups:
         branch_started = time.perf_counter()
@@ -322,8 +325,9 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             if alt_compare:
                 phases = train_uv_alternating(trainer, train_data, indices, seed, enable_uv,
                                               selection, vertex_state, policy.candidate_settings['ema_beta'],
-                                              objective='rgb_distortion' if group in ('fft_ppo_rgb_uv', 'fft_ppo_rgb_constrained_uv') else 'distortion',
-                                              rgb_tolerance=opt.refine_uv_rgb_tolerance if group == 'fft_ppo_rgb_constrained_uv' else None)
+                                              objective='rgb_distortion' if group in ('fft_ppo_rgb_uv', 'fft_ppo_rgb_constrained_uv', 'fft_ppo_rgb_fallback_uv') else 'distortion',
+                                              rgb_tolerance=opt.refine_uv_rgb_tolerance if group in ('fft_ppo_rgb_constrained_uv', 'fft_ppo_rgb_fallback_uv') else None,
+                                              fallback_ratio=opt.refine_uv_fallback_distortion_max_ratio if group == 'fft_ppo_rgb_fallback_uv' else None)
                 uv_record = phases['uv']
             else:
                 _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],
@@ -361,7 +365,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             branch['total_uv_seconds'] = sum(stage['stage_seconds'] for stage in uv_stages)
             if enable_uv:
                 branch['uv_updates'] = {key: sum(stage[key] for stage in uv_stages)
-                                        for key in ('attempted', 'accepted', 'rejected')}
+                                        for key in ('attempted', 'accepted', 'rejected', 'fallback_attempted', 'fallback_accepted', 'fallback_rejected')
+                                        if all(key in stage for stage in uv_stages)}
                 reasons = {}
                 for stage in uv_stages:
                     for reason, count in stage['reasons'].items():
@@ -402,7 +407,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         report['quality_gain_vs_rl_no_uv'] = gains
     if repair_required:
         report['uv_update_failures'] = [name for name, _, enable_uv in groups
-                                        if enable_uv and not report['branches'][name]['uv_updates']['accepted']]
+                                        if enable_uv and not (report['branches'][name]['uv_updates']['accepted'] +
+                                                              report['branches'][name]['uv_updates'].get('fallback_accepted', 0))]
     _save_json(os.path.join(output, 'uv_short_evaluation.json'), report)
     if repair_required and report['uv_update_failures']:
         raise RuntimeError('Repaired comparison recorded no accepted UV steps in: ' +

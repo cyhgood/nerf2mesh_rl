@@ -633,7 +633,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_uv_atlas_compare', 'refine_uv_perceptual_metrics', 'refine_uv_alternate_steps',
                         'refine_uv_pre_steps', 'refine_uv_alternate_lr', 'refine_uv_alternation_compare',
                         'refine_uv_objective', 'refine_uv_distortion_weight', 'refine_uv_rgb_compare',
-                        'refine_uv_rgb_nonincrease', 'refine_uv_rgb_tolerance', 'refine_uv_gradient_diagnostics',
+                        'refine_uv_rgb_nonincrease', 'refine_uv_rgb_tolerance', 'refine_uv_rgb_fallback',
+                        'refine_uv_fallback_distortion_max_ratio', 'refine_uv_gradient_diagnostics',
                         'refine_uv_test_view', 'refine_uv_test_crop', 'refine_uv_repair_initial',
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
@@ -650,6 +651,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                             distortion_weight=opt.refine_uv_distortion_weight)
             if getattr(opt, 'refine_uv_rgb_nonincrease', False):
                 config['uv_alternation']['rgb_nonincrease_tolerance'] = opt.refine_uv_rgb_tolerance
+                if getattr(opt, 'refine_uv_rgb_fallback', False):
+                    config['uv_alternation']['fallback_distortion_max_ratio'] = opt.refine_uv_fallback_distortion_max_ratio
     carried_policy = episode['policy'] if episode is not None else None
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource

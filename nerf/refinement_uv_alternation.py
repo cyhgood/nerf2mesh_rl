@@ -110,10 +110,12 @@ def _reference(vertices, faces, uv_det):
     return torch.linalg.inv(local * scale), cross / cross.sum()
 
 
-def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1., gradient_diagnostics=False, rgb_tolerance=None):
+def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1., gradient_diagnostics=False, rgb_tolerance=None, fallback_ratio=None):
     """Optimize only UV coordinates using frozen training-view RGB weights."""
     if rgb_tolerance is not None and (rgb_loss is None or not np.isfinite(rgb_tolerance) or rgb_tolerance < 0):
         raise ValueError('RGB tolerance requires an RGB objective and a finite nonnegative value')
+    if fallback_ratio is not None and (rgb_tolerance is None or not np.isfinite(fallback_ratio) or fallback_ratio < 1):
+        raise ValueError('RGB fallback requires an RGB tolerance and a finite distortion ratio at least 1')
     started = time.perf_counter()
     reference_uv = model.uv_vertices.detach().cpu().numpy().astype(np.float64)
     corners = model.uv_faces.detach().cpu().numpy()
@@ -130,7 +132,9 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
     weights = 1 + np.where(valid, np.clip(means / max(scale, 1e-12), 0, 4), 0)
     record = {
         'version': UV_ALTERNATION_VERSION, 'objective_mode': 'rgb_distortion' if rgb_loss else 'distortion',
-        'distortion_weight': distortion_weight, 'rgb_nonincrease_tolerance': rgb_tolerance, 'attempt_losses': [], 'attempted': 0, 'accepted': 0, 'rejected': 0, 'reasons': {},
+        'distortion_weight': distortion_weight, 'rgb_nonincrease_tolerance': rgb_tolerance,
+        'fallback_distortion_max_ratio': fallback_ratio, 'fallback_attempted': 0, 'fallback_accepted': 0,
+        'fallback_rejected': 0, 'attempt_losses': [], 'attempted': 0, 'accepted': 0, 'rejected': 0, 'reasons': {},
         'weight_source': 'training selection views, current render mean per-face RGB SmoothL1; 1 + clip(error / positive median, 0, 4)',
         'energy': 'sum normalized 3D area times weight times (||J||_F^2 + ||J^-1||_F^2)',
         'valid_pixels': int(pixels[valid].sum()), 'observed_faces': int(valid.sum()),
@@ -251,7 +255,51 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
             optimizer.load_state_dict(state)
             record['rejected'] += 1
             record['reasons'][reason] = record['reasons'].get(reason, 0) + 1
-            break
+            if reason != 'rgb_loss_increased' or fallback_ratio is None:
+                break
+            record['fallback_attempted'] += 1
+            fallback = {'before': current, 'candidate': None, 'rejection_reason': None,
+                        'distortion_limit': initial['distortion'] * fallback_ratio}
+            attempt['fallback'] = fallback
+            direction = gradient.detach().clone()
+            direction[fixed] = 0
+            norm = torch.linalg.vector_norm(direction[~fixed])
+            fallback_reason = None
+            try:
+                if not torch.isfinite(norm) or norm <= 0:
+                    fallback_reason = 'nonfinite_or_zero_rgb_direction'
+                else:
+                    with torch.no_grad():
+                        param.copy_(before - lr * direction / norm)
+                        candidate = param.detach().cpu().numpy().astype(np.float64)
+                        fallback_reason = ('no_uv_coordinate_change' if torch.equal(param, before) else
+                                           uv_safety_reason(candidate, corners, ref_det, pinned, reference_uv))
+                        if fallback_reason is None:
+                            fallback['candidate'] = numbers(losses())
+                            values = fallback['candidate']
+                            if values['rgb'] is None or values['distortion'] is None or values['objective'] is None:
+                                fallback_reason = 'nonfinite_fallback_loss'
+                            elif values['rgb'] >= current['rgb']:
+                                fallback_reason = 'fallback_rgb_not_decreased'
+                            elif values['distortion'] > fallback['distortion_limit']:
+                                fallback_reason = 'fallback_distortion_limit'
+            except RuntimeError as error:
+                fallback_reason = 'fallback_runtime_error'
+                fallback['error'] = str(error)
+            fallback['rejection_reason'] = fallback_reason
+            if fallback_reason:
+                with torch.no_grad():
+                    param.copy_(before)
+                optimizer.load_state_dict(state)
+                record['fallback_rejected'] += 1
+                record['reasons'][fallback_reason] = record['reasons'].get(fallback_reason, 0) + 1
+                break
+            fallback_delta = param.detach() - before
+            fallback['uv_displacement'] = {'changed_vertices': int(torch.count_nonzero(fallback_delta.norm(dim=1))),
+                                           'max': float(fallback_delta.norm(dim=1).max())}
+            record['fallback_accepted'] += 1
+            current = fallback['candidate']
+            continue
         if 'gradient_diagnostics' in attempt:
             delta = (param.detach() - before)[~fixed].double()
             if attempt['gradient_diagnostics']['finite']:
@@ -308,7 +356,7 @@ def _rgb_objective(trainer, dataset, views):
     return loss
 
 
-def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta, *, objective=None, rgb_tolerance=None):
+def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta, *, objective=None, rgb_tolerance=None, fallback_ratio=None):
     """Matched geometry and appearance phases, with optional UV-only work."""
     from nerf.refinement_multiround import _observe_silhouette
 
@@ -342,7 +390,11 @@ def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex
                                          rgb_tolerance=(rgb_tolerance if rgb_tolerance is not None else
                                                         getattr(trainer.opt, 'refine_uv_rgb_tolerance', 0.)
                                                         if getattr(trainer.opt, 'refine_uv_rgb_nonincrease', False) and
-                                                        not getattr(trainer.opt, 'refine_uv_rgb_compare', False) else None))
+                                                        not getattr(trainer.opt, 'refine_uv_rgb_compare', False) else None),
+                                         fallback_ratio=(fallback_ratio if fallback_ratio is not None else
+                                                         getattr(trainer.opt, 'refine_uv_fallback_distortion_max_ratio', 1.01)
+                                                         if getattr(trainer.opt, 'refine_uv_rgb_fallback', False) and
+                                                         not getattr(trainer.opt, 'refine_uv_rgb_compare', False) else None))
                 except RuntimeError as error:
                     uv_record = {'objective_mode': objective, 'attempted': 0, 'accepted': 0, 'rejected': 0,
                                  'reasons': {}, 'skipped': 'rgb_uv_runtime_error', 'error': str(error),

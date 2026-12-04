@@ -197,3 +197,35 @@ def test_rgb_nonincrease_allows_improvement_and_rejects_invalid_tolerances():
     for bad in (-1., float('nan')):
         with pytest.raises(ValueError, match='tolerance'):
             relax_uv(fan(), [], 1, .005, rgb_loss=lambda uv: uv.sum(), rgb_tolerance=bad)
+
+
+def test_rgb_fallback_from_rollback_and_distortion_cap():
+    objective = lambda uv: .01 * uv[4, 0]
+    model = fan()
+    initial = model.uv_vertices.clone()
+    result = relax_uv(model, [], 1, .005, rgb_loss=objective, distortion_weight=1.,
+                      rgb_tolerance=0., fallback_ratio=1.01)
+    assert result['reasons']['rgb_loss_increased'] == 1
+    assert result['fallback_attempted'] == result['fallback_accepted'] == 1
+    assert result['loss_after']['rgb'] < result['loss_before']['rgb']
+    assert result['loss_after']['distortion'] <= result['loss_before']['distortion'] * 1.01
+    assert model.uv_vertices[4, 0] < initial[4, 0]
+    torch.testing.assert_close(model.uv_vertices[:4], initial[:4], atol=0, rtol=0)
+    constrained = fan()
+    rejected = relax_uv(constrained, [], 1, .005, rgb_loss=objective, distortion_weight=1.,
+                        rgb_tolerance=0., fallback_ratio=1.)
+    assert rejected['fallback_rejected'] == 1
+    assert rejected['reasons']['fallback_distortion_limit'] == 1
+    torch.testing.assert_close(constrained.uv_vertices, initial, atol=0, rtol=0)
+
+
+def test_fallback_unsafe_candidate_restores_state():
+    model = fan()
+    original = model.uv_vertices.clone()
+    with mock.patch('nerf.refinement_uv_alternation.uv_safety_reason',
+                    side_effect=[None, None, 'uv_triangle_overlap']):
+        result = relax_uv(model, [], 1, .005, rgb_loss=lambda uv: .01 * uv[4, 0],
+                          rgb_tolerance=0., fallback_ratio=1.1)
+    assert result['fallback_rejected'] == 1
+    assert result['reasons']['uv_triangle_overlap'] == 1
+    torch.testing.assert_close(model.uv_vertices, original, rtol=0, atol=0)

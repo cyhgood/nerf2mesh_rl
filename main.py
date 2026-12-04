@@ -217,6 +217,9 @@ if __name__ == '__main__':
     parser.add_argument('--refine_uv_rgb_nonincrease', action='store_true',
                         help='reject UV candidates that increase training-view RGB loss beyond the tolerance')
     parser.add_argument('--refine_uv_rgb_tolerance', type=float, default=0.)
+    parser.add_argument('--refine_uv_rgb_fallback', action='store_true',
+                        help='try RGB descent after a candidate is rejected for RGB increase')
+    parser.add_argument('--refine_uv_fallback_distortion_max_ratio', type=float, default=1.01)
     parser.add_argument('--refine_uv_rgb_compare', action='store_true',
                         help='compare UV-off, distortion and RGB-distortion controls on a repaired bootstrap')
     parser.add_argument('--refine_uv_alternation_compare', action='store_true',
@@ -257,6 +260,10 @@ if __name__ == '__main__':
     if opt.refine_uv_rgb_compare:
         opt.refine_uv_alternation_compare = True
         opt.refine_uv_repair_initial = True
+    if not math.isfinite(opt.refine_uv_fallback_distortion_max_ratio) or opt.refine_uv_fallback_distortion_max_ratio < 1:
+        parser.error('Fallback distortion ratio must be finite and at least 1')
+    if opt.refine_uv_rgb_fallback and not opt.refine_uv_rgb_nonincrease:
+        parser.error('RGB fallback requires --refine_uv_rgb_nonincrease')
     if not math.isfinite(opt.refine_uv_rgb_tolerance) or opt.refine_uv_rgb_tolerance < 0:
         parser.error('--refine_uv_rgb_tolerance must be finite and nonnegative')
     if opt.refine_uv_rgb_nonincrease and (opt.refine_uv_alternate_steps <= 0 or

@@ -486,6 +486,18 @@ class UVPPOTest(unittest.TestCase):
             starts = [branch['initial_state_sha256'] for branch in guarded_report['branches'].values()]
             self.assertTrue(all(start == starts[0] for start in starts))
 
+            opt.refine_uv_rgb_fallback = True
+            opt.refine_uv_fallback_distortion_max_ratio = 1.01
+            opt.refine_experiment_output = os.path.join(root, 'alternation-fallback')
+            with mock.patch('nerf.refinement_uv_repair.repair_uv_layout', side_effect=fake_repair), \
+                 mock.patch('nerf.refinement_uv_alternation.relax_uv', side_effect=simulate_uv) as calls:
+                fallback_report = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            self.assertIn('fft_ppo_rgb_fallback_uv', fallback_report['branches'])
+            self.assertEqual(sum(call.kwargs.get('fallback_ratio') == 1.01 for call in calls.call_args_list), 3)
+            self.assertTrue(all(branch['initial_state_sha256'] == starts[0]
+                                for branch in fallback_report['branches'].values()))
+
+
 
             from nerf.refinement_uv_repair import UVRepairError
             opt.refine_experiment_output = os.path.join(root, 'repair-diagnostic-failure')
