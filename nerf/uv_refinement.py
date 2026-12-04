@@ -466,9 +466,11 @@ def validate_uv_optimizer(optimizer, model):
 def restore_uv_bootstrap(trainer, checkpoint, resolution):
     """Restore one independent continuation, including live optimizer state."""
     from nerf.stage1_topology_checkpoint import restore_topology
+    from nerf.refinement_scaler import validate_scaler_compatibility, restore_scaler
 
     model = trainer.model
     validate_uv_checkpoint(checkpoint, resolution)
+    validate_scaler_compatibility(trainer, checkpoint, 'UV bootstrap')
     topology = checkpoint['stage1_topology']
     if len(topology['v_cumsum']) != 2 or len(topology['f_cumsum']) != 2:
         raise ValueError('UV bootstrap requires exactly one mesh cascade')
@@ -483,7 +485,7 @@ def restore_uv_bootstrap(trainer, checkpoint, resolution):
     trainer.optimizer.load_state_dict(copy.deepcopy(checkpoint['mesh_optimizer']))
     trainer.lr_scheduler.load_state_dict(copy.deepcopy(checkpoint['mesh_scheduler']))
     validate_uv_optimizer(trainer.optimizer, model)
-    trainer.scaler.load_state_dict(copy.deepcopy(checkpoint['scaler']))
+    restore_scaler(trainer, checkpoint, 'UV bootstrap')
     trainer.global_step = int(checkpoint['global_step'])
 
 

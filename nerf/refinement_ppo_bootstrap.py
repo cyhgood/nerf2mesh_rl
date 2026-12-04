@@ -129,6 +129,10 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
         differences = [key for key, value in expected.items() if bootstrap.get(key) != value]
         if differences:
             raise ValueError('PPO bootstrap source or warmup differs from the resumed trajectory: ' + ', '.join(differences))
+        from nerf.refinement_scaler import validate_scaler_compatibility
+        validate_scaler_compatibility(trainer, bootstrap, 'PPO bootstrap')
+        if not bootstrap_resume:
+            validate_scaler_compatibility(trainer, saved, 'PPO trajectory')
         if getattr(opt, 'refine_uv_resume_audit', False):
             trajectory = os.path.join(output, 'trajectory.pt')
             if bootstrap_resume:
@@ -157,7 +161,8 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
                 trainer.optimizer.load_state_dict(bootstrap['mesh_optimizer'])
                 trainer.lr_scheduler = trainer.lr_scheduler_fn(trainer.optimizer)
                 trainer.lr_scheduler.load_state_dict(bootstrap['mesh_scheduler'])
-                trainer.scaler.load_state_dict(bootstrap['scaler'])
+                from nerf.refinement_scaler import restore_scaler
+                restore_scaler(trainer, bootstrap, 'PPO bootstrap')
                 trainer.global_step = bootstrap['global_step']
             if short_comparison:
                 trainer._ppo_bootstrap_vertex_state = bootstrap['vertex_gradient_state']
@@ -195,6 +200,8 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
                      'initial_mesh': os.path.abspath(opt.mesh), 'initial_mesh_sha256': sha256_file(opt.mesh),
                      'mesh_optimizer': trainer.optimizer.state_dict(), 'mesh_scheduler': trainer.lr_scheduler.state_dict(),
                      'scaler': trainer.scaler.state_dict(), 'bootstrap_seconds': time.perf_counter() - started}
+        from nerf.refinement_scaler import precision_info
+        bootstrap['precision'] = precision_info(trainer)
         if getattr(opt, 'stage1_uv_joint', False):
             from nerf.uv_refinement import capture_uv_state
             bootstrap['uv_state'] = capture_uv_state(trainer.model)

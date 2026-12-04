@@ -124,6 +124,8 @@ def _refine(trainer, order, decisions, budget, vertex_state, validate_area=False
 def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=None, alternation_test_data=None):
     started_run = time.perf_counter()
     opt, model = trainer.opt, trainer.model
+    from nerf.refinement_scaler import validate_scaler_compatibility
+    validate_scaler_compatibility(trainer, checkpoint, 'UV comparison bootstrap')
     rounds, steps, budget = opt.refine_multibranch_rounds, opt.refine_experiment_steps, opt.refine_face_budget
     seeds = opt.refine_random_seeds
     selection, evaluation = opt.refine_selection_views, opt.refine_evaluation_views
@@ -249,7 +251,9 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                                     for view, old, new in zip(evaluation, before, after)])
         del before, after, originals, repaired
         repaired_path = os.path.join(output, 'repaired_bootstrap_stage1.pt')
+        from nerf.refinement_scaler import precision_info
         checkpoint = dict(checkpoint, **_live_state(trainer), uv_initial_repair=repair,
+                          precision=precision_info(trainer),
                           source_uv_initialization=checkpoint.get('uv_initialization'),
                           uv_initialization={'version': checkpoint['uv_state']['version'],
                                              'initialization': repair.get('appearance_transfer', 'repair')})

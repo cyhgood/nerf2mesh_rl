@@ -124,7 +124,7 @@ class PairedTrajectoryTest(unittest.TestCase):
         from pathlib import Path
         from test_uv_ppo_integration import UVPPOTest, Dataset
         from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
-        from scripts.compare_uv_resume import Comparison, audit_runs
+        from scripts.compare_uv_resume import Comparison, audit_runs, compare_runs
 
         class Dataset8(Dataset):
             def collate(self, index):
@@ -172,6 +172,8 @@ class PairedTrajectoryTest(unittest.TestCase):
                 o.refine_uv_alternate_lr, o.refine_uv_solver = .01, 'lbfgs'
                 o.refine_stop_after_round = stop
                 o.refine_uv_resume_audit = bool(resume)
+                t.fp16 = o.fp16 = True
+                t.scaler = torch.amp.GradScaler('cpu', enabled=True)
                 t.uv_joint_initialization = {'version': 'test'}
                 return t
             data = Dataset8()
@@ -220,6 +222,17 @@ class PairedTrajectoryTest(unittest.TestCase):
             state_check = Comparison(0., 0.); state_check.group('live_state', saved, current)
             self.assertFalse(state_check.failures, state_check.failures)
             run_ppo_bootstrap(make(partial, bootstrap, stop=1), data, data)
+            from nerf.refinement_rl import file_sha256
+            stopped = partial / 'trajectory.pt'
+            stopped_hash = file_sha256(str(stopped))
+            incompatible = torch.load(stopped, map_location='cpu', weights_only=False)
+            incompatible['scaler'] = {}
+            incompatible['precision']['grad_scaler_enabled'] = False
+            mismatch_path = root / 'incompatible_trajectory.pt'
+            torch.save(incompatible, mismatch_path)
+            with self.assertRaisesRegex(ValueError, 'PPO trajectory precision/GradScaler mismatch'):
+                run_ppo_bootstrap(make(partial, mismatch_path), data, data)
+            self.assertEqual(stopped_hash, file_sha256(str(stopped)))
             run_ppo_bootstrap(make(partial, partial / 'trajectory.pt'), data, data)
             run_ppo_bootstrap(make(repeat, bootstrap), data, data)
             run_ppo_bootstrap(make(original, bootstrap, enabled=False), data, data)
@@ -235,6 +248,19 @@ class PairedTrajectoryTest(unittest.TestCase):
                           'uv_state.uv_vertices', 'uv_state.uv_faces', 'uv_state.appearance', 'rounds.paired_rewards'):
                 self.assertEqual(audit['restart']['restored']['groups'][group]['failures'], 0, group)
             self.assertGreater(a['ppo_history'][0]['batch']['valid_actor_samples'], 0)
+            # Even equal trajectory scalers must match the shared bootstrap at round zero.
+            initial = torch.load(full / 'audit_round_0000.pt', map_location='cpu', weights_only=False)
+            initial['scaler'] = {}
+            initial.pop('precision', None)  # Reproduce a legacy audit without precision metadata.
+            changed_a, changed_b = root / 'initial_a.pt', root / 'initial_b.pt'
+            torch.save(initial, changed_a); torch.save(initial, changed_b)
+            mismatch = compare_runs(str(changed_a), str(changed_b), open_round=0)
+            self.assertFalse(mismatch['match'])
+            self.assertGreater(mismatch['groups']['start_0.bootstrap.scaler']['failures'], 0)
+            self.assertGreater(mismatch['groups']['start_1.bootstrap.scaler']['failures'], 0)
+            self.assertEqual(mismatch['scaler_diagnostics']['initial_scaler_equals_bootstrap'], [False, False])
+            self.assertTrue(mismatch['scaler_diagnostics']['bootstrap']['grad_scaler_enabled'])
+            self.assertFalse(mismatch['scaler_diagnostics']['trajectories'][0]['grad_scaler_enabled'])
             for transition in a['transitions']:
                 p = transition['paired_reward_diagnostics']
                 np.testing.assert_allclose(transition['reward'], p['paired_reward'], equal_nan=True)

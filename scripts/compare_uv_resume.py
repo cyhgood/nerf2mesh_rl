@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from nerf.refinement_rl import file_sha256
+from nerf.refinement_scaler import checkpoint_precision
 from nerf.uv_refinement import _mesh_fingerprint, validate_uv_checkpoint
 
 
@@ -194,6 +195,12 @@ def compare_runs(first, second, atol=1e-6, rtol=1e-5, expected_rounds=3, *, open
             'bootstrap_sha256': hashes[0], 'atol': atol, 'rtol': rtol, 'tolerance_rule': 'abs(a-b) <= atol + rtol*abs(b)',
             'exact_fields': 'integer, bool, strings, array dtype/shape, topology and RNG bytes; NaN matches NaN only',
             'paths': [os.path.abspath(first), os.path.abspath(second)], 'faces': [len(x['triangles']) for x in states],
+            'scaler_diagnostics': {'bootstrap_file': os.path.abspath(states[0]['config']['checkpoint']),
+                'bootstrap': checkpoint_precision(bootstrap),
+                'trajectories': [checkpoint_precision(state) for state in states],
+                'initial_comparison_definition': 'start_i.bootstrap.scaler compares trajectory i scaler against the shared bootstrap scaler',
+                'initial_scaler_equals_bootstrap': ([state['scaler'] == bootstrap['scaler'] for state in states]
+                                                     if open_round == 0 else None)},
             'global_steps': [x['global_step'] for x in states], 'ppo_updates': [len(x['ppo_history']) for x in states],
             'valid_actor_samples': [x['ppo_history'][0].get('batch', {}).get('valid_actor_samples') if x['ppo_history'] else None
                                     for x in states],

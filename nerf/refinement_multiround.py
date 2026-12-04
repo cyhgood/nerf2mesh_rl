@@ -791,6 +791,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     if opt.refine_multiround_resume:
         saved = (episode['active'] if episode is not None else
                  torch.load(opt.refine_multiround_resume, map_location='cpu'))
+        from nerf.refinement_scaler import validate_scaler_compatibility
+        validate_scaler_compatibility(trainer, saved, 'PPO trajectory')
         old_config = dict(saved['config'])
         requested_config = dict(config)
         if fft_mode and 'categorical_candidate_order' not in old_config:
@@ -995,7 +997,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         if getattr(opt, 'stage1_uv_joint', False):
             from nerf.uv_refinement import validate_uv_optimizer
             validate_uv_optimizer(trainer.optimizer, model)
-        trainer.scaler.load_state_dict(saved['scaler'])
+        from nerf.refinement_scaler import restore_scaler
+        restore_scaler(trainer, saved, 'PPO trajectory')
         trainer.global_step = saved['global_step']
         if old_feature_version == FEATURE_VERSION:
             policy.load_state_dict(saved['policy'])
@@ -1046,6 +1049,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             transitions = []
 
     def snapshot(finished, audit_name=None, *, trajectory=True):
+        from nerf.refinement_scaler import precision_info
         state = {'config': config, 'completed': finished, 'global_step': trainer.global_step,
                  'model': model.state_dict(), 'vertices': model.vertices.detach(),
                  'triangles': model.triangles.detach(), 'v_cumsum': model.v_cumsum,
@@ -1056,7 +1060,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                  'vertex_mapping': vertex_mapping, 'ema_initialization': ema_initialization,
                  'ema_warmup': ema_warmup,
                  'reward_transition': reward_transition,
-                 'generator_state': generator.get_state(), 'history': history, 'transitions': transitions}
+                 'generator_state': generator.get_state(), 'history': history, 'transitions': transitions,
+                 'precision': precision_info(trainer)}
         if getattr(opt, 'stage1_uv_joint', False):
             from nerf.uv_refinement import capture_uv_state
             state['uv_state'] = capture_uv_state(model)

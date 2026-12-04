@@ -54,6 +54,10 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
             bootstrap.get('initial_mesh_sha256') != mesh_hash or bootstrap.get('stage0_sha256') != stage0_hash):
         raise ValueError('Episode bootstrap, original mesh, Stage 0 or warmup does not match')
     validate_uv_checkpoint(bootstrap, opt.stage1_uv_atlas_size)
+    from nerf.refinement_scaler import validate_scaler_compatibility
+    validate_scaler_compatibility(trainer, bootstrap, 'Episode UV bootstrap')
+    if resuming and loaded.get('active') is not None:
+        validate_scaler_compatibility(trainer, loaded['active'], 'Active PPO episode')
     config = {'bootstrap': str(bootstrap_path), 'bootstrap_sha256': bootstrap_hash,
               'mesh_sha256': mesh_hash, 'stage0_sha256': stage0_hash, 'selection_views': selection,
               'evaluation_views': evaluation, 'episodes_per_update': per_update, 'updates': updates,

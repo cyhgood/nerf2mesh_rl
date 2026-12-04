@@ -57,8 +57,21 @@ class BootstrapTest(unittest.TestCase):
             self.assertTrue(opt.refine)
             self.assertEqual(calls, [[0]])
             self.assertEqual(sha256_file(stage0), stage0_hash); self.assertEqual(sha256_file(mesh), mesh_hash)
+            bootstrap_path = opt.ckpt
+            opt.refine_multiround_resume = bootstrap_path
+            opt.refine_experiment_output = os.path.join(root, 'incompatible')
+            trainer.fp16 = opt.fp16 = True
+            trainer.scaler = torch.amp.GradScaler('cpu', enabled=True)
+            with patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=AssertionError('must not train')), \
+                    patch('nerf.refinement_ppo_bootstrap.run_multiround', side_effect=AssertionError('must not roll out')):
+                with self.assertRaisesRegex(ValueError, 'PPO bootstrap precision/GradScaler mismatch'):
+                    run_ppo_bootstrap(trainer, dataset, dataset)
+            self.assertFalse(os.path.exists(opt.refine_experiment_output))
+            trainer.fp16 = opt.fp16 = False
+            trainer.scaler = torch.amp.GradScaler('cpu', enabled=False)
+            opt.refine_experiment_output = output
             trajectory = os.path.join(root, 'trajectory.pt')
-            torch.save({'config': {'checkpoint': opt.ckpt}}, trajectory)
+            torch.save({'config': {'checkpoint': opt.ckpt}, 'scaler': trainer.scaler.state_dict()}, trajectory)
             opt.refine_multiround_resume = trajectory
             with patch('nerf.refinement_ppo_bootstrap._train_branch', side_effect=AssertionError('must not warm up again')), \
                     patch('nerf.refinement_ppo_bootstrap.run_multiround', side_effect=rollout):
