@@ -121,6 +121,7 @@ class UVPPOTest(unittest.TestCase):
         from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
         from scripts.compare_uv_resume import audit_runs, compare_runs
         from scripts.diagnose_uv_resume import diagnose, diagnose_round, face_ids
+        from scripts.diagnose_ppo_resume import diagnose as diagnose_ppo
         with tempfile.TemporaryDirectory() as root:
             stage0, mesh = os.path.join(root, 'stage0'), os.path.join(root, 'mesh')
             for path in (stage0, mesh):
@@ -162,6 +163,12 @@ class UVPPOTest(unittest.TestCase):
             run_ppo_bootstrap(resume, Dataset(), Dataset())
             a = os.path.join(full_dir, 'trajectory.pt'); b = os.path.join(part_dir, 'trajectory.pt')
             repeat = os.path.join(repeat_dir, 'trajectory.pt')
+            ppo_diagnostic = diagnose_ppo(full_dir, part_dir, restored_round=1)
+            self.assertTrue(ppo_diagnostic['boundary_comparison']['within_tolerance'])
+            self.assertTrue(ppo_diagnostic['saved_vs_restored']['match'])
+            self.assertEqual(len(ppo_diagnostic['epoch_audits']), 3)
+            self.assertTrue(all(e['comparison']['within_tolerance'] for e in ppo_diagnostic['epoch_audits']))
+            json.dumps(ppo_diagnostic, allow_nan=False)
             diagnostic = diagnose(Path(full_dir), Path(repeat_dir), 3)
             json.dumps(diagnostic, allow_nan=False)
             self.assertTrue(all(item['first_differing_recorded_stage'] is None

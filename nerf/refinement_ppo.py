@@ -217,14 +217,14 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
                    'normalized_advantage_distribution': distribution([s['advantage'] for s in valid_decisions])}
 
 
-def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5, entropy_coef=.01):
+def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5, entropy_coef=.01, epoch_observer=None):
     if not 0 < clip < 1 or epochs < 1 or min(value_coef, entropy_coef) < 0:
         raise ValueError('Invalid PPO hyperparameters')
     num_actor = sum(s['advantage'] is not None for item in batch for s in item['steps'])
     num_value = sum(len(item['critic_nodes']) for item in batch)
     logs = []
     if not num_actor and not num_value: return logs
-    for _ in range(epochs):
+    for epoch in range(epochs):
         optimizer.zero_grad(); policy_total = entropy_total = value_total = 0.
         ratios, kls, clipped = [], [], []
         for item in batch:
@@ -264,6 +264,8 @@ def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5
                      'clip_fraction': float(np.mean(clipped)) if clipped else None,
                      'approx_kl': float(np.mean(kls)) if kls else None, 'valid_actor_samples': num_actor,
                      'valid_critic_samples': num_value, 'gradient_norm': float(norm)})
+        if epoch_observer is not None:
+            epoch_observer(epoch + 1, logs[-1])
     return logs
 
 class FFTFaceValueGNN(FaceValueGNN):

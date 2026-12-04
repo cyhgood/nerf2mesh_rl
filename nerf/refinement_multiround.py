@@ -1300,8 +1300,17 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         batch, batch_stats = prepare_ppo_batch(policy, critic, transitions, returns)
         if short_comparison and ppo_baseline == 'critic' and batch_stats['valid_actor_samples'] == 0:
             raise ValueError('Short PPO batch has no executed request with a valid return; refusing to claim a policy update')
+        def audit_ppo_epoch(epoch, metrics):
+            # Separate, write-once diagnostics: never alter resumable trajectory state.
+            name = 'audit_ppo_update_{:04d}_epoch_{:04d}.pt'.format(len(ppo_history) + 1, epoch)
+            with open(os.path.join(opt.refine_experiment_output, name), 'xb') as file:
+                torch.save({'update': len(ppo_history) + 1, 'epoch': epoch,
+                            'policy': policy.state_dict(),
+                            'ppo_critic': critic.state_dict() if critic is not None else None,
+                            'policy_optimizer': optimizer.state_dict(), 'metrics': metrics}, file)
         ppo_metrics = {'batch': batch_stats, 'epochs': ppo_update(policy, critic, optimizer, batch,
-                       ppo_clip, ppo_epochs, ppo_value_coef, ppo_entropy_coef),
+                       ppo_clip, ppo_epochs, ppo_value_coef, ppo_entropy_coef,
+                       epoch_observer=audit_ppo_epoch if audit else None),
                        'credit_assignment': config['ppo']['credit']}
         for transition, item in zip(transitions, batch):
             transition['ppo_decisions'] = [{key: step[key] for key in

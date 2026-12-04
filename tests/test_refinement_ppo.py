@@ -1,4 +1,5 @@
 import copy
+import io
 import unittest
 
 import numpy as np
@@ -21,6 +22,30 @@ class Critic(torch.nn.Module):
 
 
 class PPOTest(unittest.TestCase):
+    def test_epoch_observation_does_not_change_update_or_rng(self):
+        def run(observe):
+            torch.manual_seed(17)
+            actor, transition = self.transition()
+            critic = Critic()
+            batch, _ = prepare_ppo_batch(actor, critic, [transition], [np.array([1., 2., 3., 4.])])
+            optimizer = torch.optim.Adam(list(actor.parameters()) + list(critic.parameters()), lr=.01)
+            snapshots = []
+            def record(epoch, metrics):
+                buffer = io.BytesIO()
+                torch.save({'policy': actor.state_dict(), 'critic': critic.state_dict(),
+                            'optimizer': optimizer.state_dict(), 'metrics': metrics}, buffer)
+                snapshots.append((epoch, buffer.getvalue()))
+            metrics = ppo_update(actor, critic, optimizer, batch, epochs=3,
+                                 epoch_observer=record if observe else None)
+            return actor.state_dict(), critic.state_dict(), optimizer.state_dict(), metrics, torch.get_rng_state(), snapshots
+        a, b = run(False), run(True)
+        for x, y in zip(a[:3], b[:3]):
+            from scripts.compare_uv_resume import Comparison
+            c = Comparison(0., 0.); c.group('state', x, y)
+            self.assertFalse(c.failures)
+        self.assertEqual(a[3], b[3]); torch.testing.assert_close(a[4], b[4], rtol=0, atol=0)
+        self.assertEqual([x[0] for x in b[5]], [1, 2, 3])
+
     def test_graph_critic_reads_remaining_budget(self):
         vertices = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
         graph, _, _, _ = make_graph(vertices, np.array([[0, 1, 2]]))
