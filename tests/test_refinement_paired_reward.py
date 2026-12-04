@@ -28,6 +28,26 @@ def observation(faces, rgb, detail, valid):
 
 
 class PairedRewardTest(unittest.TestCase):
+    def test_audit_filters_only_control_metadata_not_rewards_or_discrete_actions(self):
+        from scripts.compare_uv_resume import Comparison, trajectory_record
+        import copy
+        record = {'actions': np.array([True, False]), 'parent_face_id': np.array([0, 1]),
+                  'paired_reward_diagnostics': {'paired_reward': np.array([.1, .2]),
+                    'control': {'seconds': 1., 'cuda_peak_extra_bytes': 10,
+                                'live_state_isolation': {'unchanged': True, 'changed': [],
+                                    'before_sha256': {'model': 'a'}, 'after_sha256': {'model': 'a'}}}}}
+        changed = copy.deepcopy(record)
+        changed['paired_reward_diagnostics']['control']['seconds'] = 2.
+        changed['paired_reward_diagnostics']['control']['live_state_isolation']['before_sha256']['model'] = 'b'
+        c = Comparison(0., 0.); c.group('round', trajectory_record(record), trajectory_record(changed))
+        self.assertFalse(c.failures)
+        changed['paired_reward_diagnostics']['paired_reward'][0] += .01
+        c = Comparison(0., 0.); c.group('round', trajectory_record(record), trajectory_record(changed))
+        self.assertTrue(c.failures); self.assertFalse(c.exact_failures)
+        changed['actions'][0] = False
+        c = Comparison(1., 0.); c.group('round', trajectory_record(record), trajectory_record(changed))
+        self.assertTrue(c.exact_failures)
+
     def test_passive_and_budget_rejected_can_overlap(self):
         event = {'edge_events': [{'requester_face': 0, 'added_faces': 2}],
                  'passive_faces': [1], 'request_status': {0: 'executed', 1: 'budget', 2: 'budget_not_considered'}}
@@ -104,7 +124,7 @@ class PairedTrajectoryTest(unittest.TestCase):
         from pathlib import Path
         from test_uv_ppo_integration import UVPPOTest, Dataset
         from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
-        from scripts.compare_uv_resume import Comparison
+        from scripts.compare_uv_resume import Comparison, audit_runs
 
         class Dataset8(Dataset):
             def collate(self, index):
@@ -137,11 +157,11 @@ class PairedTrajectoryTest(unittest.TestCase):
             root = Path(tmp); stage0 = root / 'stage0'; mesh = root / 'mesh'
             stage0.write_text('stage0'); mesh.write_text('mesh')
             def make(path, resume='', stop=0, enabled=True):
-                t = bind(UVPPOTest().trainer(str(path), 'scratch', str(mesh), str(resume), rounds=2))
+                t = bind(UVPPOTest().trainer(str(path), 'scratch', str(mesh), str(resume), rounds=3))
                 o = t.opt
                 o.stage, o.refine_mode, o.bound, o.ind_dim, o.gui = 1, 'local', 1, 0, False
                 o.refine_multiround, o.stage0_checkpoint = True, str(stage0)
-                o.refine_ppo_bootstrap_steps, o.refine_multiround_horizon = 2, 2
+                o.refine_ppo_bootstrap_steps, o.refine_multiround_horizon = 2, 3
                 o.refine_selection_views, o.refine_evaluation_views = [0], [1]
                 o.refine_ppo_baseline = 'critic'
                 o.refine_experiment_steps = 5
@@ -158,7 +178,7 @@ class PairedTrajectoryTest(unittest.TestCase):
             source = root / 'source'
             run_ppo_bootstrap(make(source, stop=1), data, data)
             bootstrap = source / 'bootstrap_stage1.pt'
-            full = root / 'full'; partial = root / 'partial'; original = root / 'original'
+            full = root / 'full'; partial = root / 'partial'; original = root / 'original'; repeat = root / 'repeat'
             full_trainer = make(full, bootstrap)
             run_ppo_bootstrap(full_trainer, data, data)
             gc.collect()
@@ -201,11 +221,20 @@ class PairedTrajectoryTest(unittest.TestCase):
             self.assertFalse(state_check.failures, state_check.failures)
             run_ppo_bootstrap(make(partial, bootstrap, stop=1), data, data)
             run_ppo_bootstrap(make(partial, partial / 'trajectory.pt'), data, data)
+            run_ppo_bootstrap(make(repeat, bootstrap), data, data)
             run_ppo_bootstrap(make(original, bootstrap, enabled=False), data, data)
             a, b, c = [torch.load(p / 'trajectory.pt', map_location='cpu', weights_only=False)
                        for p in (full, partial, original)]
-            self.assertEqual(a['global_step'], 12)
+            self.assertEqual(a['global_step'], 17)
             self.assertEqual(len(a['ppo_history']), 1)
+            audit = audit_runs(str(full / 'trajectory.pt'), str(repeat / 'trajectory.pt'), str(partial / 'trajectory.pt'))
+            self.assertEqual(audit['verdict'], 'match', audit)
+            self.assertTrue(audit['restart']['restored']['match'])
+            for group in ('model', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'ppo_rng_state',
+                          'generator_state', 'triangles', 'vertex_mapping', 'transitions',
+                          'uv_state.uv_vertices', 'uv_state.uv_faces', 'uv_state.appearance', 'rounds.paired_rewards'):
+                self.assertEqual(audit['restart']['restored']['groups'][group]['failures'], 0, group)
+            self.assertGreater(a['ppo_history'][0]['batch']['valid_actor_samples'], 0)
             for transition in a['transitions']:
                 p = transition['paired_reward_diagnostics']
                 np.testing.assert_allclose(transition['reward'], p['paired_reward'], equal_nan=True)
@@ -217,6 +246,17 @@ class PairedTrajectoryTest(unittest.TestCase):
                 self.assertIn('fixed_old_pixel_region', p)
                 self.assertIn('common_owner_diagnostic', p)
                 self.assertGreater(p['valid_face_counts']['fixed_region_detail'], 0)
+                self.assertTrue(p['control']['live_state_isolation']['unchanged'])
+                for decision in transition['ppo_decisions']:
+                    credit = decision['credit_breakdown']
+                    self.assertEqual(credit['target'], decision['target'])
+                    self.assertEqual(credit['normalized_advantage'], decision['advantage'])
+                    if credit['target'] is not None:
+                        total = credit['requester']['lineage_return'] + sum(
+                            x['lineage_return'] for x in credit['passive_neighbors'] if x['included_in_target'])
+                        self.assertAlmostEqual(credit['target'], total)
+                        self.assertIsInstance(credit['requester']['detail_missing'], bool)
+                        self.assertIsInstance(credit['requester']['detail_valid_pixels'], int)
             for key in ('model', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'policy', 'policy_optimizer'):
                 check = Comparison(0., 0.); check.group(key, a[key], b[key]); self.assertFalse(check.failures, check.failures)
             # Control is isolated: changing only reward selection leaves geometry/atlas
@@ -224,7 +264,7 @@ class PairedTrajectoryTest(unittest.TestCase):
             for key in ('model', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'generator_state', 'ppo_rng_state'):
                 check = Comparison(0., 0.); check.group(key, a[key], c[key]); self.assertFalse(check.failures, check.failures)
             self.assertEqual([x['training_indices'] for x in a['transitions']], [x['training_indices'] for x in c['transitions']])
-            pre_a, pre_c = [torch.load(p / 'audit_round_0002.pt', map_location='cpu', weights_only=False)
+            pre_a, pre_c = [torch.load(p / 'audit_round_0003.pt', map_location='cpu', weights_only=False)
                             for p in (full, original)]
             for key in ('policy', 'policy_optimizer', 'ppo_critic', 'generator_state', 'ppo_rng_state'):
                 check = Comparison(0., 0.); check.group(key, pre_a[key], pre_c[key]); self.assertFalse(check.failures, check.failures)

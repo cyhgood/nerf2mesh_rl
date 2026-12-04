@@ -217,6 +217,46 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
                    'normalized_advantage_distribution': distribution([s['advantage'] for s in valid_decisions])}
 
 
+def paired_credit_breakdown(transition, lineage, step):
+    """Describe the existing requester/passive credit; does not alter PPO."""
+    lineage = np.asarray(lineage, dtype=np.float64)
+    reward = np.asarray(transition['reward'], dtype=np.float64)
+    info = transition['paired_reward_diagnostics']
+    region = (info['original_detail_regions'] if transition.get('reward_source') == 'original'
+              else info['fixed_old_pixel_region'])
+    def number(value):
+        return float(value) if np.isfinite(value) else None
+    def face_record(face):
+        return {'face': int(face), 'immediate_reward': number(reward[face]),
+                'lineage_return': number(lineage[face]),
+                'rgb_pixel_count': int(transition['reward_pixels'][face] if transition.get('reward_source') == 'original'
+                                       else region['rgb']['count'][face]),
+                'detail_valid_pixels': int(region['detail']['count'][face]),
+                'detail_missing': bool(region['detail']['missing'][face]),
+                'coverage_source': ('original_region_rgb_count_and_before_after_detail' if transition.get('reward_source') == 'original'
+                                    else 'paired_fixed_old_pixel_region')}
+    face = step['face']
+    executed = step['status'] == 'executed' and face is not None
+    requester = face_record(face) if face is not None else None
+    eligible = executed and np.isfinite(lineage[face])
+    passive = set(map(int, transition['event']['passive_faces']))
+    neighbor_records = []
+    if executed:
+        edges = [edge for edge in transition['event']['edge_events'] if int(edge['requester_face']) == face]
+        if len(edges) != 1:
+            raise ValueError('Executed PPO requester must have exactly one edge event')
+        for neighbor in map(int, edges[0]['affected_faces']):
+            if neighbor in passive:
+                record = face_record(neighbor)
+                record['included_in_target'] = bool(eligible and np.isfinite(lineage[neighbor]))
+                neighbor_records.append(record)
+    return {'requester': requester, 'passive_neighbors': neighbor_records,
+            'requester_included_in_target': bool(eligible),
+            'target': step['target'], 'baseline': step['baseline'],
+            'raw_advantage': step['raw_advantage'], 'normalized_advantage': step['advantage'],
+            'definition': 'target sums requester lineage return and finite affected passive-neighbor lineage returns; approximate shared-edge credit'}
+
+
 def ppo_update(actor, critic, optimizer, batch, clip=.2, epochs=3, value_coef=.5, entropy_coef=.01, epoch_observer=None):
     if not 0 < clip < 1 or epochs < 1 or min(value_coef, entropy_coef) < 0:
         raise ValueError('Invalid PPO hyperparameters')

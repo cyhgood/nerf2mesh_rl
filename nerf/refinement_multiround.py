@@ -1141,9 +1141,18 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         model.triangles_errors = torch.tensor(sums, dtype=torch.float32, device=trainer.device)
         model.triangles_errors_cnt = torch.tensor(observations, dtype=torch.float32, device=trainer.device)
         if paired_enabled:
-            from nerf.refinement_paired_reward import run_control
+            from nerf.refinement_paired_reward import run_control, isolation_fingerprints
+            control_before = (isolation_fingerprints(trainer, policy, optimizer, critic, generator, vertex_state)
+                              if audit else None)
             control_detail, control_diagnostics = run_control(trainer, train_data, indices, step_seed,
                 selection_views, reward_views, vertex_state, ema_beta, alternate, observe_detail)
+            if audit:
+                control_after = isolation_fingerprints(trainer, policy, optimizer, critic, generator, vertex_state)
+                changed = [key for key in control_before if control_before[key] != control_after[key]]
+                control_diagnostics['live_state_isolation'] = {'before_sha256': control_before,
+                    'after_sha256': control_after, 'unchanged': not changed, 'changed': changed}
+                if changed:
+                    raise RuntimeError('Paired control changed live state: ' + ', '.join(changed))
         current_vertices = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
         graph_files = None
         graph_state = None
@@ -1389,7 +1398,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     returns, child_stats = lineage_returns(transitions, opt.refine_multiround_gamma, return_missing=True)
     ppo_metrics = None
     if ppo_enabled:
-        from nerf.refinement_ppo import prepare_ppo_batch, ppo_update
+        from nerf.refinement_ppo import prepare_ppo_batch, ppo_update, paired_credit_breakdown
         ppo_start = time.perf_counter() if short_comparison else None
         batch, batch_stats = prepare_ppo_batch(policy, critic, transitions, returns)
         if short_comparison and ppo_baseline == 'critic' and batch_stats['valid_actor_samples'] == 0:
@@ -1406,10 +1415,13 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                        ppo_clip, ppo_epochs, ppo_value_coef, ppo_entropy_coef,
                        epoch_observer=audit_ppo_epoch if audit else None),
                        'credit_assignment': config['ppo']['credit']}
-        for transition, item in zip(transitions, batch):
+        for transition, item, values in zip(transitions, batch, returns):
             transition['ppo_decisions'] = [{key: step[key] for key in
                 ('face', 'budget', 'old_logp', 'status', 'target', 'old_value', 'baseline', 'raw_advantage', 'advantage')}
                 for step in item['steps']]
+            if transition.get('paired_reward_diagnostics') is not None:
+                for decision, step in zip(transition['ppo_decisions'], item['steps']):
+                    decision['credit_breakdown'] = paired_credit_breakdown(transition, values, step)
         ppo_history.append(ppo_metrics)
         if short_comparison:
             ppo_metrics['update_seconds'] = time.perf_counter() - ppo_start

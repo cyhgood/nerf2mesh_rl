@@ -7,7 +7,7 @@ import torch
 
 from meshutils import subdivide_longest_edges
 from nerf.refinement_candidates import CategoricalFaceDecisions, candidates_in_face_id_order
-from nerf.refinement_ppo import FaceValueGNN, prepare_ppo_batch, ppo_update, ppo_surrogate
+from nerf.refinement_ppo import FaceValueGNN, prepare_ppo_batch, ppo_update, ppo_surrogate, paired_credit_breakdown
 from nerf.refinement_gnn import policy_graph_state
 from nerf.refinement_texture import TEXTURE_FEATURE_VERSION
 from test_refinement_graph import graph as make_graph
@@ -22,6 +22,26 @@ class Critic(torch.nn.Module):
 
 
 class PPOTest(unittest.TestCase):
+    def test_paired_credit_distinguishes_missing_passive_returns(self):
+        region = {'rgb': {'count': np.array([4, 5, 6])},
+                  'detail': {'count': np.array([2, 0, 3]), 'missing': np.array([False, True, False])}}
+        transition = {'reward_source': 'paired', 'reward': np.array([.1, .2, np.nan]),
+                      'event': {'passive_faces': [1, 2],
+                                'edge_events': [{'requester_face': 0, 'affected_faces': [0, 1, 2]}]},
+                      'paired_reward_diagnostics': {'fixed_old_pixel_region': region}}
+        step = {'face': 0, 'status': 'executed', 'target': 4., 'baseline': .5,
+                'raw_advantage': 3.5, 'advantage': 1.}
+        result = paired_credit_breakdown(transition, np.array([1.5, 2.5, np.nan]), step)
+        self.assertEqual(result['requester']['immediate_reward'], .1)
+        self.assertEqual(result['requester']['lineage_return'], 1.5)
+        included, missing = result['passive_neighbors']
+        self.assertEqual(included['immediate_reward'], .2)
+        self.assertTrue(included['detail_missing']); self.assertEqual(included['detail_valid_pixels'], 0)
+        self.assertTrue(included['included_in_target'])
+        self.assertIsNone(missing['lineage_return']); self.assertFalse(missing['included_in_target'])
+        self.assertEqual(result['target'], 4.)
+        self.assertEqual(result['normalized_advantage'], 1.)
+
     def test_epoch_observation_does_not_change_update_or_rng(self):
         def run(observe):
             torch.manual_seed(17)

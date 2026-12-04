@@ -8,6 +8,22 @@ import numpy as np
 VERSION = 'fixed_old_face_paired_rgb_detail_v1'
 
 
+def isolation_fingerprints(trainer, policy, policy_optimizer, critic, generator, vertex_state):
+    """Audit live states without modifying them; intentionally costly on GPU."""
+    import random
+    import torch
+    from nerf.refinement_uv_evaluation import _live_state, _state_hash
+
+    rng = {'python': random.getstate(), 'numpy': np.random.get_state(),
+           'torch': torch.get_rng_state(),
+           'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+    live = _live_state(trainer)
+    live.update(policy=policy.state_dict(), policy_optimizer=policy_optimizer.state_dict(),
+                critic=critic.state_dict() if critic is not None else None,
+                generator=generator.get_state(), random_state=rng, vertex_state=vertex_state)
+    return {key: _state_hash(value) for key, value in live.items()}
+
+
 def face_roles(event, face_count):
     """Return independent flags: a budget-rejected request can also be passive."""
     active = np.zeros(face_count, dtype=bool)

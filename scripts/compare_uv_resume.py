@@ -85,6 +85,29 @@ def load(path):
     except TypeError: return torch.load(path, map_location='cpu')
 
 
+def trajectory_record(record):
+    """Remove performance metadata and cross-run hashes, not trajectory values."""
+    record = {k: v for k, v in record.items() if k != 'observation_graphs'}
+    diagnostic = record.get('paired_reward_diagnostics')
+    if diagnostic is None:
+        return record
+    diagnostic = dict(diagnostic)
+    control = dict(diagnostic.get('control') or {})
+    for key in ('seconds', 'cuda_peak_extra_bytes'):
+        control.pop(key, None)
+    isolation = control.get('live_state_isolation')
+    if isolation is not None:
+        control['live_state_isolation'] = {key: isolation[key] for key in ('unchanged', 'changed')}
+    losses = control.get('training_losses')
+    if isinstance(losses, dict) and isinstance(losses.get('uv'), dict):
+        losses = dict(losses)
+        losses['uv'] = {k: v for k, v in losses['uv'].items() if k not in ('seconds', 'stage_seconds')}
+        control['training_losses'] = losses
+    diagnostic['control'] = control
+    record['paired_reward_diagnostics'] = diagnostic
+    return record
+
+
 def compare_runs(first, second, atol=1e-6, rtol=1e-5, expected_rounds=3, *, open_round=None):
     if not math.isfinite(atol) or not math.isfinite(rtol) or min(atol, rtol) < 0 or expected_rounds < 1:
         raise ValueError('Tolerances and expected round count must be valid')
@@ -150,6 +173,9 @@ def compare_runs(first, second, atol=1e-6, rtol=1e-5, expected_rounds=3, *, open
             *[[{key: record.get(key) for key in discrete_fields} for record in run] for run in records])
     for key in ('policy_graph', 'features', 'training_losses'):
         c.group('rounds.' + key, *[[record.get(key) for record in run] for run in records])
+    if any(record.get('paired_reward_diagnostics') is not None for run in records for record in run):
+        c.group('rounds.paired_rewards', *[[trajectory_record(record).get('paired_reward_diagnostics')
+                                           for record in run] for run in records])
     for key in ('global_step', 'vertices', 'triangles', 'v_cumsum', 'f_cumsum', 'model', 'mesh_optimizer',
                 'mesh_scheduler', 'scaler', 'policy', 'policy_optimizer', 'ppo_history',
                 'generator_state', 'ppo_rng_state', 'vertex_gradient_ema', 'vertex_gradient_seen', 'vertex_mapping',
@@ -158,8 +184,7 @@ def compare_runs(first, second, atol=1e-6, rtol=1e-5, expected_rounds=3, *, open
             raise ValueError('Trajectory missing comparison field: ' + key)
         values = [state[key] for state in states]
         if key in ('history', 'transitions'):
-            values = [[{k: v for k, v in record.items() if k != 'observation_graphs'}
-                       for record in run] for run in values]
+            values = [[trajectory_record(record) for record in run] for run in values]
         c.group(key, *values)
     c.group('ppo_critic', states[0].get('ppo_critic'), states[1].get('ppo_critic'))
     for key in sorted(set(states[0]['uv_state']) | set(states[1]['uv_state'])):
@@ -174,7 +199,7 @@ def compare_runs(first, second, atol=1e-6, rtol=1e-5, expected_rounds=3, *, open
                                     for x in states],
             'trajectory_rounds': rounds, 'groups': c.groups, 'failures': c.failures,
             'exact_failures': c.exact_failures,
-            'note': 'Floating CUDA values may differ within tolerance; discrete topology, sampled actions and RNG state must match exactly.'}
+            'note': 'Floating CUDA values may differ within tolerance; discrete topology, sampled actions and RNG state must match exactly. Control timings, memory peaks and cross-run isolation hashes are excluded; within-control isolation status remains compared.'}
 
 
 def audit_runs(continuous, repeat, resumed, atol=1e-6, rtol=1e-5, expected_rounds=3):
