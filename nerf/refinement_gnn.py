@@ -24,6 +24,8 @@ def policy_graph_state(graph):
             state[key] = np.asarray(graph[key]).copy()
     state['edge_length_scale'] = float(np.sqrt(graph['metadata']['candidate_info']['normalization_scales'][0]))
     state['texture_feature_version'] = graph['metadata'].get('texture_feature_version')
+    if 'node_feature_names' in graph['metadata']:
+        state['node_feature_names'] = list(graph['metadata']['node_feature_names'])
     return state
 
 

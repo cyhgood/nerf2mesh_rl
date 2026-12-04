@@ -771,6 +771,23 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         if critic is not None:
             critic.load_state_dict(carried_policy['ppo_critic'], strict=True)
         optimizer.load_state_dict(copy.deepcopy(carried_policy['policy_optimizer']))
+    policy_initialization = None
+    if ppo_enabled:
+        from nerf.refinement_uv_evaluation import _state_hash
+        actor_path = getattr(opt, 'refine_ppo_init_actor', '')
+        critic_path = getattr(opt, 'refine_ppo_init_critic', '')
+        policy_initialization = {
+            'version': 'ppo_policy_initialization_v1',
+            'actor': {'source': 'episode_carried' if carried_policy is not None else 'checkpoint' if actor_path else 'random',
+                      'checkpoint': os.path.abspath(actor_path) if actor_path and carried_policy is None else None,
+                      'checkpoint_sha256': file_sha256(actor_path) if actor_path and carried_policy is None else None,
+                      'weights_sha256': _state_hash(policy.state_dict())},
+            'critic': {'source': 'none' if critic is None else 'episode_carried' if carried_policy is not None else 'checkpoint' if critic_path else 'random',
+                       'checkpoint': os.path.abspath(critic_path) if critic is not None and critic_path and carried_policy is None else None,
+                       'checkpoint_sha256': file_sha256(critic_path) if critic is not None and critic_path and carried_policy is None else None,
+                       'weights_sha256': _state_hash(critic.state_dict()) if critic is not None else None},
+            'random_seed': opt.seed,
+            'note': 'Hashes identify initialized weights before PPO updates; random weights use torch.manual_seed with this seed.'}
     generator = torch.Generator().manual_seed(opt.seed)
     transitions = []
     history = []
@@ -791,6 +808,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     if opt.refine_multiround_resume:
         saved = (episode['active'] if episode is not None else
                  torch.load(opt.refine_multiround_resume, map_location='cpu'))
+        if ppo_enabled:
+            policy_initialization = saved.get('policy_initialization', {
+                'version': 'legacy_unrecorded', 'note': 'Original initialization provenance was not saved; current policy and optimizer are restored from this trajectory.'})
         from nerf.refinement_scaler import validate_scaler_compatibility
         validate_scaler_compatibility(trainer, saved, 'PPO trajectory')
         old_config = dict(saved['config'])
@@ -1001,14 +1021,20 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         restore_scaler(trainer, saved, 'PPO trajectory')
         trainer.global_step = saved['global_step']
         if old_feature_version == FEATURE_VERSION:
-            policy.load_state_dict(saved['policy'])
+            try:
+                policy.load_state_dict(saved['policy'], strict=True)
+            except RuntimeError as error:
+                raise ValueError('Resumed PPO actor weights do not match the requested feature dimensions or architecture') from error
         if ppo_enabled:
             if 'ppo_rng_state' not in saved:
                 raise ValueError('PPO resume checkpoint lacks random state')
             if critic is not None:
                 if 'ppo_critic' not in saved:
                     raise ValueError('PPO resume checkpoint lacks critic state')
-                critic.load_state_dict(saved['ppo_critic'], strict=True)
+                try:
+                    critic.load_state_dict(saved['ppo_critic'], strict=True)
+                except RuntimeError as error:
+                    raise ValueError('Resumed PPO critic weights do not match the requested feature dimensions or architecture') from error
             elif 'ppo_critic' in saved:
                 raise ValueError('Leave-one-out PPO checkpoint unexpectedly contains critic state')
         if old_feature_version == FEATURE_VERSION:
@@ -1061,7 +1087,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                  'ema_warmup': ema_warmup,
                  'reward_transition': reward_transition,
                  'generator_state': generator.get_state(), 'history': history, 'transitions': transitions,
-                 'precision': precision_info(trainer)}
+                 'precision': precision_info(trainer), 'policy_initialization': policy_initialization}
         if getattr(opt, 'stage1_uv_joint', False):
             from nerf.uv_refinement import capture_uv_state
             state['uv_state'] = capture_uv_state(model)

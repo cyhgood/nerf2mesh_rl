@@ -118,6 +118,12 @@ if __name__ == '__main__':
 
 class PairedTrajectoryTest(unittest.TestCase):
     def test_five_step_control_and_ppo_resume(self):
+        self.run_five_step_control_and_ppo_resume('paired')
+
+    def test_capacity_with_paired_reward_and_lbfgs_resume(self):
+        self.run_five_step_control_and_ppo_resume('paired_capacity')
+
+    def run_five_step_control_and_ppo_resume(self, window):
         import os
         import tempfile
         import types
@@ -165,7 +171,7 @@ class PairedTrajectoryTest(unittest.TestCase):
                 o.refine_selection_views, o.refine_evaluation_views = [0], [1]
                 o.refine_ppo_baseline = 'critic'
                 o.refine_experiment_steps = 5
-                o.refine_fft_detail, o.refine_fft_detail_window = True, 'paired'
+                o.refine_fft_detail, o.refine_fft_detail_window = True, window
                 o.refine_paired_reward, o.refine_ppo_reward_source = enabled, 'paired' if enabled else 'original'
                 o.refine_multiround_detail_weight = .5 if enabled else 0.
                 o.refine_uv_alternate_steps, o.refine_uv_pre_steps = 1, 2
@@ -240,6 +246,15 @@ class PairedTrajectoryTest(unittest.TestCase):
                        for p in (full, partial, original)]
             self.assertEqual(a['global_step'], 17)
             self.assertEqual(len(a['ppo_history']), 1)
+            self.assertEqual(a['policy_initialization']['actor']['source'], 'random')
+            self.assertEqual(a['policy_initialization']['critic']['source'], 'random')
+            self.assertEqual(a['policy_initialization']['random_seed'], 42)
+            self.assertEqual(a['policy_initialization'], b['policy_initialization'])
+            if window == 'paired_capacity':
+                self.assertTrue(any(t['training_losses']['uv']['attempted'] > 0 for t in a['transitions']),
+                                [t['training_losses']['uv'] for t in a['transitions']])
+                self.assertTrue(any(t['training_losses']['uv']['accepted'] > 0 for t in a['transitions']),
+                                [t['training_losses']['uv'] for t in a['transitions']])
             audit = audit_runs(str(full / 'trajectory.pt'), str(repeat / 'trajectory.pt'), str(partial / 'trajectory.pt'))
             self.assertEqual(audit['verdict'], 'match', audit)
             self.assertTrue(audit['restart']['restored']['match'])
@@ -269,6 +284,7 @@ class PairedTrajectoryTest(unittest.TestCase):
                 self.assertIsNone(p['control']['cuda_peak_extra_bytes'])
                 self.assertGreaterEqual(p['control']['seconds'], 0.)
                 self.assertEqual(p['control']['training_losses']['uv']['solver'], 'lbfgs')
+                self.assertEqual(transition['training_losses']['uv']['solver'], 'lbfgs')
                 self.assertIn('fixed_old_pixel_region', p)
                 self.assertIn('common_owner_diagnostic', p)
                 self.assertGreater(p['valid_face_counts']['fixed_region_detail'], 0)
@@ -292,6 +308,104 @@ class PairedTrajectoryTest(unittest.TestCase):
             self.assertEqual([x['training_indices'] for x in a['transitions']], [x['training_indices'] for x in c['transitions']])
             pre_a, pre_c = [torch.load(p / 'audit_round_0003.pt', map_location='cpu', weights_only=False)
                             for p in (full, original)]
+            if window == 'paired_capacity':
+                from nerf.refinement_gnn import RankedFFTFacePolicy
+                from nerf.refinement_ppo import FFTFaceValueGNN, prepare_ppo_batch
+                from nerf.refinement_multiround import lineage_returns
+                from nerf.refinement_fft import FFT_CAPACITY_FEATURE_VERSION, FFT_CAPACITY_POLICY_VERSION, FFT_CAPACITY_CRITIC_VERSION
+                self.assertEqual(a['config']['texture_feature_version'], FFT_CAPACITY_FEATURE_VERSION)
+                self.assertEqual(a['config']['policy_architecture'], FFT_CAPACITY_POLICY_VERSION)
+                self.assertEqual(a['config']['ppo']['critic_architecture'], FFT_CAPACITY_CRITIC_VERSION)
+                self.assertEqual(a['policy']['node_encoder.weight'].shape[1], 20)
+                self.assertEqual(a['ppo_critic']['node_encoder.weight'].shape[1], 20)
+                actor = RankedFFTFacePolicy(detail=True, detail_window=window)
+                critic = FFTFaceValueGNN(detail=True, detail_window=window)
+                actor.load_state_dict(pre_a['policy']); critic.load_state_dict(pre_a['ppo_critic'])
+                seen = []
+                def capture(module, args):
+                    seen.append(args[0].detach().numpy().copy())
+                hooks = [actor.node_encoder.register_forward_pre_hook(capture), critic.node_encoder.register_forward_pre_hook(capture)]
+                try:
+                    for transition in pre_a['transitions']:
+                        graph = transition['policy_graph']; nodes = graph['node_features']
+                        self.assertEqual(nodes.shape[1], 21)
+                        self.assertEqual(graph['node_feature_names'][-5:], ['uv_texel_area_log', 'screen_pixels_mean_log',
+                            'screen_per_texel_area_log', 'uv_capacity_missing', 'uv_screen_missing'])
+                        raw, valid = graph['uv_capacity_raw'], graph['uv_capacity_valid']
+                        np.testing.assert_array_equal(valid[:, 2], valid[:, 0] & valid[:, 1])
+                        np.testing.assert_allclose(nodes[:, 16:19], np.minimum(np.log1p(np.nan_to_num(raw[:, 1:], nan=0.)), 16.), rtol=1e-6)
+                        np.testing.assert_array_equal(nodes[:, 19], ~valid[:, 0])
+                        np.testing.assert_array_equal(nodes[:, 20], ~valid[:, 1])
+                        self.assertTrue(np.isnan(raw[~valid[:, 0], 1]).all())
+                        self.assertTrue(np.isnan(raw[~valid[:, 1], 2]).all())
+                        self.assertTrue(np.isnan(raw[~valid[:, 2], 3]).all())
+                        np.testing.assert_array_equal(graph['node_to_face'][graph['face_to_node'][transition['visible']]], transition['visible'])
+                        actor.encode(graph); critic.values(graph)
+                        expected = np.concatenate((nodes[:, :6], nodes[:, 7:]), axis=1)
+                        np.testing.assert_array_equal(seen[-2], expected)
+                        np.testing.assert_array_equal(seen[-1], expected)
+                        if valid[:, 0].any():
+                            modified = dict(graph)
+                            modified['node_features'] = nodes.copy()
+                            modified['node_features'][np.flatnonzero(valid[:, 0])[0], 16] += .5
+                            self.assertFalse(torch.equal(actor.encode(graph), actor.encode(modified)))
+                            self.assertFalse(torch.equal(critic.values(graph), critic.values(modified)))
+                        incompatible_graph = dict(graph, texture_feature_version='face_target_fft_uv_detail_paired_v3')
+                        with self.assertRaisesRegex(ValueError, 'matching graph feature version and width'):
+                            actor.encode(incompatible_graph)
+                        with self.assertRaisesRegex(ValueError, 'matching graph feature version and width'):
+                            critic.values(incompatible_graph)
+                    returns = lineage_returns(pre_a['transitions'], a['config']['gamma'])
+                    batch, stats = prepare_ppo_batch(actor, critic, pre_a['transitions'], returns)
+                    self.assertGreater(stats['valid_actor_samples'], 0)
+                    for item, transition in zip(batch, a['transitions']):
+                        np.testing.assert_allclose(transition['reward'], transition['paired_reward_diagnostics']['paired_reward'], equal_nan=True)
+                        for step, saved in zip(item['steps'], transition['ppo_decisions']):
+                            self.assertEqual(step['old_logp'], saved['old_logp'])
+                            self.assertEqual(step['target'], saved['target'])
+                finally:
+                    for hook in hooks: hook.remove()
+                from nerf.refinement_fft import FFT_PAIRED_FEATURE_VERSION, FFT_PAIRED_POLICY_VERSION, FFT_PAIRED_CRITIC_VERSION
+                from nerf.refinement_uv_evaluation import _state_hash
+                legacy = copy.deepcopy(a)
+                legacy['config']['texture_feature_version'] = FFT_PAIRED_FEATURE_VERSION
+                legacy['config']['policy_architecture'] = FFT_PAIRED_POLICY_VERSION
+                legacy['config']['ppo']['critic_architecture'] = FFT_PAIRED_CRITIC_VERSION
+                legacy['config']['fft_config']['detail_window'] = 'paired'
+                legacy['policy'] = RankedFFTFacePolicy(detail=True, detail_window='paired').state_dict()
+                legacy['ppo_critic'] = FFTFaceValueGNN(detail=True, detail_window='paired').state_dict()
+                legacy_path = root / 'old_feature_policy.pt'; torch.save(legacy, legacy_path)
+                old_actor = make(root / 'old_actor_rejected', bootstrap)
+                old_actor.opt.refine_ppo_init_actor = str(legacy_path)
+                with self.assertRaisesRegex(ValueError, 'observation version or cutoff mismatch'):
+                    run_ppo_bootstrap(old_actor, data, data)
+                old_critic = make(root / 'old_critic_rejected', bootstrap)
+                old_critic.opt.refine_ppo_init_critic = str(legacy_path)
+                with self.assertRaisesRegex(ValueError, 'critic source has incompatible graph features'):
+                    run_ppo_bootstrap(old_critic, data, data)
+                malformed = copy.deepcopy(a)
+                malformed['policy']['node_encoder.weight'] = torch.zeros(32, 15)
+                malformed_path = root / 'wrong_width_policy.pt'; torch.save(malformed, malformed_path)
+                wrong_width = make(root / 'wrong_width_rejected', bootstrap)
+                wrong_width.opt.refine_ppo_init_actor = str(malformed_path)
+                with self.assertRaisesRegex(ValueError, 'incompatible feature dimensions'):
+                    run_ppo_bootstrap(wrong_width, data, data)
+                wrong_resume = make(root / 'wrong_resume_rejected', full / 'trajectory.pt')
+                wrong_resume.opt.refine_fft_detail_window = 'paired'
+                wrong_resume.opt.refine_uv_resume_audit = False
+                with self.assertRaisesRegex(ValueError, 'architecture/feature version mismatch'):
+                    run_ppo_bootstrap(wrong_resume, data, data)
+                initialized_dir = root / 'initialized_from_capacity'
+                initialized = make(initialized_dir, bootstrap)
+                initialized.opt.refine_ppo_init_actor = initialized.opt.refine_ppo_init_critic = str(full / 'trajectory.pt')
+                run_ppo_bootstrap(initialized, data, data)
+                initialized_state = torch.load(initialized_dir / 'trajectory.pt', map_location='cpu', weights_only=False)
+                provenance = initialized_state['policy_initialization']
+                self.assertEqual(provenance['actor']['source'], 'checkpoint')
+                self.assertEqual(provenance['critic']['source'], 'checkpoint')
+                self.assertEqual(provenance['actor']['checkpoint_sha256'], file_sha256(str(full / 'trajectory.pt')))
+                self.assertEqual(provenance['actor']['weights_sha256'], _state_hash(a['policy']))
+                self.assertEqual(provenance['critic']['weights_sha256'], _state_hash(a['ppo_critic']))
             for key in ('policy', 'policy_optimizer', 'ppo_critic', 'generator_state', 'ppo_rng_state'):
                 check = Comparison(0., 0.); check.group(key, pre_a[key], pre_c[key]); self.assertFalse(check.failures, check.failures)
             original_with_control = root / 'original_with_control'
