@@ -260,7 +260,10 @@ def run_control(trainer, dataset, indices, seed, selection_views, reward_views, 
                               'cuda_peak_extra_bytes': peak_extra,
                               'cuda_peak_definition': ('peak allocated bytes above pre-control allocation when it exceeds the '
                                                        'previous process high-water mark; otherwise unknown (null), including CPU'),
-                              'training_losses': losses, 'messages': messages}
+                              'training_losses': losses, 'messages': messages,
+                              'training_indices': [int(value) for value in indices], 'training_seed': int(seed),
+                              'selection_views': [int(value) for value in selection_views],
+                              'reward_views': [int(value) for value in reward_views]}
     finally:
         random.setstate(random_state[0]); np.random.set_state(random_state[1]); torch.set_rng_state(random_state[2])
         if cuda_state is not None:

@@ -668,7 +668,7 @@ class UVPPOTest(unittest.TestCase):
             def stop_in_second_episode(destination, progress):
                 original_save(destination, progress)
                 if (destination.endswith('episodes.pt') and progress['next_episode'] == 2 and
-                        progress['active'] is not None):
+                        progress['active'] is not None and len(progress['active']['transitions']) == 1):
                     raise RuntimeError('simulated interruption')
 
             with mock.patch.object(refinement_uv_episodes, '_save', side_effect=stop_in_second_episode):

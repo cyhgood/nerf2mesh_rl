@@ -1098,6 +1098,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             state['ppo_rng_state'] = {'python': random.getstate(), 'numpy': np.random.get_state(),
                                       'torch': torch.get_rng_state(),
                                       'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+        if episode is not None:
+            state['episode_start'] = episode.get('start_evidence')
         if short_comparison:
             state['short_elapsed_seconds'] = trainer._short_seconds_before + time.perf_counter() - trainer._short_start
         if audit and audit_name:
@@ -1131,6 +1133,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                      trajectory=False)
         else:
             snapshot(False, 'audit_round_0000.pt', trajectory=False)
+    elif episode is not None and not opt.refine_multiround_resume:
+        # Persist initial actor, critic, optimizer and RNG before the first round.
+        snapshot(False, trajectory=False)
     target_round = min(horizon, len(transitions) + opt.refine_multiround_rounds)
     for t in range(len(transitions), target_round):
         global_round = len(history) + t
@@ -1173,11 +1178,12 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         model.triangles_errors_cnt = torch.tensor(observations, dtype=torch.float32, device=trainer.device)
         if paired_enabled:
             from nerf.refinement_paired_reward import run_control, isolation_fingerprints
+            verify_control = audit or episode is not None
             control_before = (isolation_fingerprints(trainer, policy, optimizer, critic, generator, vertex_state)
-                              if audit else None)
+                              if verify_control else None)
             control_detail, control_diagnostics = run_control(trainer, train_data, indices, step_seed,
                 selection_views, reward_views, vertex_state, ema_beta, alternate, observe_detail)
-            if audit:
+            if verify_control:
                 control_after = isolation_fingerprints(trainer, policy, optimizer, critic, generator, vertex_state)
                 changed = [key for key in control_before if control_before[key] != control_after[key]]
                 control_diagnostics['live_state_isolation'] = {'before_sha256': control_before,
