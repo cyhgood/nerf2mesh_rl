@@ -195,6 +195,9 @@ if __name__ == '__main__':
                         help='collect this many complete UV episodes before each PPO update')
     parser.add_argument('--refine_ppo_episode_updates', type=int, default=1,
                         help='number of multi-episode PPO update batches for this run')
+    parser.add_argument('--refine_ppo_source_manifest', default='', help='verified multi-bootstrap training scene manifest')
+    parser.add_argument('--refine_record_dataset_provenance', action='store_true',
+                        help='embed Blender train/val file and camera-setting hashes in a new UV bootstrap')
     parser.add_argument('--refine_ppo_bootstrap_steps', type=int, default=0, help='optimize Stage 1 from Stage 0 and initial mesh before PPO collection')
     parser.add_argument('--refine_rank_stop', action='store_true', help='include a learned categorical stop action')
     parser.add_argument('--refine_min_face_area', type=float, default=1e-12, help='minimum valid triangle area')
@@ -376,6 +379,10 @@ if __name__ == '__main__':
         parser.error('PPO episode and update counts must be positive')
     if opt.refine_ppo_episode_updates > 1 and opt.refine_ppo_episodes_per_update == 1:
         parser.error('Multiple episode updates require --refine_ppo_episodes_per_update greater than one')
+    if opt.refine_ppo_source_manifest and opt.refine_ppo_episodes_per_update < 2:
+        parser.error('--refine_ppo_source_manifest requires multi-episode PPO')
+    if opt.refine_record_dataset_provenance and (not opt.stage1_uv_joint or opt.refine_multiround_resume or opt.refine_uv_short_eval):
+        parser.error('--refine_record_dataset_provenance requires a new joint-UV bootstrap run')
     if opt.refine_ppo_episodes_per_update > 1 and (
             not opt.stage1_uv_joint or not opt.refine_fft_detail or
             opt.refine_fft_detail_window != 'paired_capacity' or not opt.refine_multiround_resume or
@@ -482,6 +489,11 @@ if __name__ == '__main__':
 
     seed_everything(opt.seed)
 
+    asset_before_loading = None
+    if opt.refine_record_dataset_provenance and not opt.refine_multiround_resume:
+        from nerf.stage0_initialization import sha256_file
+        asset_before_loading = {'stage0_sha256': sha256_file(opt.stage0_checkpoint),
+                                'initial_mesh_sha256': sha256_file(opt.mesh)}
     model = NeRFNetwork(opt)
     
     # criterion = torch.nn.MSELoss(reduction='none')
@@ -529,6 +541,10 @@ if __name__ == '__main__':
         
         optimizer = lambda model: torch.optim.Adam(model.get_params(opt.lr), eps=1e-15)
 
+        source_before_loading = None
+        if opt.refine_record_dataset_provenance and not opt.refine_multiround_resume:
+            from nerf.refinement_uv_sources import dataset_provenance
+            source_before_loading = dataset_provenance(opt, opt.path)
         train_loader = NeRFDataset(opt, device=device, type=opt.train_split).dataloader()
 
         max_epoch = np.ceil(opt.iters / len(train_loader)).astype(np.int32)
@@ -547,6 +563,12 @@ if __name__ == '__main__':
         scheduler = lambda optimizer: optim.lr_scheduler.LambdaLR(optimizer, lambda iter: 0.1 ** min(iter / opt.iters, 1))
 
         trainer = Trainer('ngp', opt, model, device=device, workspace=opt.workspace, optimizer=optimizer, criterion=criterion, ema_decay=0.95 if opt.stage == 0 else None, fp16=opt.fp16, lr_scheduler=scheduler, scheduler_update_every_step=True, use_checkpoint=opt.ckpt, eval_interval=eval_interval, save_interval=save_interval)
+        if asset_before_loading is not None:
+            current_assets = {'stage0_sha256': sha256_file(opt.stage0_checkpoint), 'initial_mesh_sha256': sha256_file(opt.mesh)}
+            if (current_assets != asset_before_loading or
+                    (getattr(trainer, 'stage0_initialization', None) or {}).get('sha256') != asset_before_loading['stage0_sha256']):
+                raise ValueError('Stage 0 checkpoint or initial mesh changed during model loading')
+            trainer._asset_provenance_on_load = asset_before_loading
         if opt.stage1_uv_joint and not opt.refine_uv_short_eval and not opt.refine_multiround_resume:
             from nerf.uv_refinement import initialize_uv_joint
             trainer.uv_joint_initialization = initialize_uv_joint(trainer.model, opt.stage1_uv_atlas_size)
@@ -564,6 +586,10 @@ if __name__ == '__main__':
         
         else:
             valid_loader = NeRFDataset(opt, device=device, type='val').dataloader()
+            if source_before_loading is not None:
+                if dataset_provenance(opt, opt.path) != source_before_loading:
+                    raise ValueError('Train/validation dataset files changed while loading')
+                trainer._dataset_provenance_on_load = source_before_loading
 
             if opt.refine_uv_short_eval:
                 from nerf.refinement_uv_evaluation import run_uv_comparison

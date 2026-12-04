@@ -679,7 +679,11 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(len(interrupted['pending']), 1)
             self.assertEqual(len(interrupted['active']['transitions']), 1)
             self.assertEqual(interrupted['updates'], [])
-            resumed = run_ppo_bootstrap(campaign(interrupted_dir, progress_path), data, data)
+            resume_trainer = campaign(interrupted_dir, progress_path)
+            # New disabled source options are compatible with older single-source progress.
+            resume_trainer.opt.refine_ppo_source_manifest = ''
+            resume_trainer.opt.refine_record_dataset_provenance = False
+            resumed = run_ppo_bootstrap(resume_trainer, data, data)
             for key in ('policy_state', 'last_generator_state'):
                 torch.testing.assert_close(continuous[key], resumed[key], atol=0, rtol=0)
             self.assertEqual(continuous['updates'], resumed['updates'])

@@ -1,5 +1,6 @@
 """Collect independent UV episodes before committing a shared PPO update."""
 from pathlib import Path
+import copy
 import random
 
 import numpy as np
@@ -48,6 +49,7 @@ def _episode_record(active):
             'training_seeds': [(config['seed'] + i) % 2**32 for i in range(len(active['transitions']))],
             'generator_state': active['generator_state'], 'ppo_rng_state': active['ppo_rng_state'],
             'final_global_step': active['global_step'], 'bootstrap_sha256': config['checkpoint_sha256'],
+            'source': active.get('episode_source'),
             'bootstrap_start': active.get('episode_start'), 'policy_initialization': initialization,
             'sampled_policy_sha256': sampled_actor,
             'sampled_critic_sha256': sampled_critic,
@@ -75,6 +77,21 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
     resuming = loaded.get('version') == EPISODE_VERSION
     if resuming and supplied != destination:
         raise ValueError('Resume episodes.pt in its original output directory')
+    registry = None
+    manifest_path = getattr(opt, 'refine_ppo_source_manifest', '')
+    if manifest_path:
+        from nerf.refinement_uv_sources import load_sources
+        registry = load_sources(trainer, manifest_path)
+        first = registry['sources'][0]
+        if (Path(opt.mesh).resolve() != Path(first['mesh']) or
+                Path(opt.stage0_checkpoint).resolve() != Path(first['stage0_checkpoint']) or
+                Path(opt.path).resolve() != Path(first['dataset'])):
+            raise ValueError('CLI dataset, mesh and Stage 0 must match the first training source')
+        if (list(selection) != first['selection_views'] or list(evaluation) != first['evaluation_views'] or
+                list(opt.refine_rl_reward_views or selection) != first['reward_views']):
+            raise ValueError('CLI selection, reward and validation views must match the first training source')
+        if not resuming and supplied != Path(first['bootstrap']):
+            raise ValueError('A new multi-source campaign must start with the first manifest bootstrap')
     bootstrap_path = Path(loaded['config']['bootstrap']).resolve() if resuming else supplied
     bootstrap_hash = file_sha256(bootstrap_path)
     bootstrap = torch.load(bootstrap_path, map_location='cpu') if resuming else loaded
@@ -93,7 +110,10 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
               'mesh_sha256': mesh_hash, 'stage0_sha256': stage0_hash, 'selection_views': selection,
               'evaluation_views': evaluation, 'episodes_per_update': per_update, 'updates': updates,
               'options': {key: value for key, value in vars(opt).items()
-                          if key not in ('refine_multiround_resume', 'refine_experiment_output', 'ckpt')}}
+                          if key not in ('refine_multiround_resume', 'refine_experiment_output', 'ckpt',
+                                         'refine_ppo_source_manifest', 'refine_record_dataset_provenance')}}
+    if registry is not None:
+        config['source_registry'] = registry
     for name in ('refine_ppo_init_actor', 'refine_ppo_init_critic'):
         path = getattr(opt, name, '')
         if path:
@@ -120,8 +140,14 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
             for key in ('policy', 'ppo_critic', 'policy_optimizer'):
                 if _state_hash(active_state.get(key)) != _state_hash(saved_policy.get(key)):
                     raise ValueError('Active episode {} differs from saved shared state'.format(key))
+        def matches_source(item):
+            if registry is None:
+                return item.get('bootstrap_sha256') == bootstrap_hash
+            source = item.get('source') or {}
+            return any(source == entry and item.get('bootstrap_sha256') == entry['bootstrap_sha256']
+                       for entry in registry['sources'])
         for item in loaded.get('pending', []):
-            if item.get('bootstrap_sha256') != bootstrap_hash:
+            if not matches_source(item):
                 raise ValueError('Pending episode bootstrap provenance differs')
             for key in ('sampled_policy_sha256', 'sampled_critic_sha256', 'sampled_optimizer_sha256'):
                 if key not in item:
@@ -132,7 +158,7 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
                     ('sampled_optimizer_sha256', saved_policy['policy_optimizer']))):
                 raise ValueError('Pending episode sampling policy, critic or optimizer differs from saved shared state')
         completed = loaded.get('completed_episodes', [])
-        if any(item.get('bootstrap_sha256') != bootstrap_hash for item in completed):
+        if any(not matches_source(item) for item in completed):
             raise ValueError('Completed episode bootstrap provenance differs')
         collections = [item['transitions'] for item in loaded.get('pending', []) + completed]
         if active_state is not None:
@@ -165,6 +191,8 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
 
     original = {key: getattr(opt, key) for key in ('seed', 'ckpt', 'refine_multiround_resume',
                                                     'refine_experiment_output', 'refine')}
+    if registry is not None:
+        original.update({key: getattr(opt, key) for key in ('path', 'mesh', 'stage0_checkpoint', 'refine_rl_reward_views')})
     try:
         if resuming and progress.get('active') is None and progress.get('last_rng_state') is not None:
             rng = progress['last_rng_state']
@@ -173,10 +201,28 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
                 torch.cuda.set_rng_state_all([value.cpu() for value in rng['cuda']])
         while len(progress['updates']) < updates:
             episode_id = progress['next_episode']
+            episode_source = None
+            episode_train, episode_val = train_data, val_data
+            episode_selection, episode_evaluation = selection, evaluation
+            if registry is not None:
+                from nerf.refinement_uv_sources import load_sources, load_scene_datasets
+                if load_sources(trainer, manifest_path) != registry:
+                    raise ValueError('Training source registry changed during the campaign')
+                episode_source = copy.deepcopy(registry['sources'][(episode_id - 1) % len(registry['sources'])])
+                bootstrap_path = Path(episode_source['bootstrap'])
+                bootstrap_hash = episode_source['bootstrap_sha256']
+                mesh_hash = episode_source['mesh_sha256']
+                bootstrap = torch.load(bootstrap_path, map_location='cpu')
+                opt.path, opt.mesh, opt.stage0_checkpoint = (episode_source['dataset'], episode_source['mesh'], episode_source['stage0_checkpoint'])
+                opt.refine_rl_reward_views = episode_source['reward_views']
+                episode_train, episode_val = load_scene_datasets(trainer, episode_source)
+                episode_selection, episode_evaluation = episode_source['selection_views'], episode_source['evaluation_views']
             episode_dir = output / 'episode_{:04d}'.format(episode_id)
             if getattr(opt, 'refine_observation_graph', False):
                 episode_dir.mkdir(exist_ok=True)
             active = progress['active']
+            if active is not None and registry is not None and active.get('episode_source') != episode_source:
+                raise ValueError('Active episode source does not match its deterministic schedule')
             if active is None:
                 restore_uv_bootstrap(trainer, bootstrap, opt.stage1_uv_atlas_size)
                 from nerf.refinement_uv_evaluation import _live_state, _state_hash
@@ -205,9 +251,9 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
             opt.refine_experiment_output = str(episode_dir)
             opt.refine_multiround_resume = str(destination) if active is not None else ''
             actor, critic, optimizer = run_multiround(
-                trainer, train_data, val_data, selection, evaluation,
+                trainer, episode_train, episode_val, episode_selection, episode_evaluation,
                 episode={'id': episode_id, 'active': active, 'start_evidence': start_evidence,
-                         'policy': progress['policy_state'], 'save': save_episode})
+                         'source': episode_source, 'policy': progress['policy_state'], 'save': save_episode})
             active = progress['active']
             record = _episode_record(active)
             collection = progress['pending'] + [record]

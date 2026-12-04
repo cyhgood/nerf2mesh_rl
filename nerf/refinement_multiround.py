@@ -682,7 +682,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_uv_test_view', 'refine_uv_test_crop', 'refine_uv_repair_initial',
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit',
-                        'refine_paired_reward', 'refine_ppo_reward_source', 'refine_multiround_detail_weight'}
+                        'refine_paired_reward', 'refine_ppo_reward_source', 'refine_multiround_detail_weight',
+                        'refine_ppo_source_manifest', 'refine_record_dataset_provenance'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if episode is not None:
         config['episode_id'] = episode['id']
@@ -1100,6 +1101,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                       'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
         if episode is not None:
             state['episode_start'] = episode.get('start_evidence')
+            if episode.get('source') is not None:
+                state['episode_source'] = episode['source']
         if short_comparison:
             state['short_elapsed_seconds'] = trainer._short_seconds_before + time.perf_counter() - trainer._short_start
         if audit and audit_name:

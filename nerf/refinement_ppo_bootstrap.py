@@ -170,6 +170,19 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
     else:
         if opt.ckpt != 'scratch':
             raise ValueError('New PPO bootstrap requires --ckpt scratch; never combine an unrelated Stage 1 checkpoint and mesh')
+        dataset_provenance = None
+        if getattr(opt, 'refine_record_dataset_provenance', False):
+            from nerf.refinement_uv_sources import dataset_provenance as capture_dataset_provenance
+            train_root = os.path.realpath(getattr(train_data, 'root_path', ''))
+            val_root = os.path.realpath(getattr(val_data, 'root_path', ''))
+            if not getattr(opt, 'stage1_uv_joint', False) or train_root != os.path.realpath(opt.path) or val_root != train_root:
+                raise ValueError('Dataset provenance requires joint UV and matching train/val dataset roots')
+            dataset_provenance = capture_dataset_provenance(opt, train_root)
+            if getattr(trainer, '_dataset_provenance_on_load', None) != dataset_provenance:
+                raise ValueError('Dataset provenance was not captured consistently before and after data loading')
+            assets_on_load = {'stage0_sha256': sha256_file(opt.stage0_checkpoint), 'initial_mesh_sha256': sha256_file(opt.mesh)}
+            if getattr(trainer, '_asset_provenance_on_load', None) != assets_on_load:
+                raise ValueError('Stage 0 and mesh provenance was not captured consistently during model loading')
         os.makedirs(output, exist_ok=False)
         if short_comparison:
             from nerf.stage1_short_comparison import training_indices
@@ -193,6 +206,11 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
                 _train_branch(trainer, train_data, indices, opt.seed)
         finally:
             opt.refine = before
+        if dataset_provenance is not None and capture_dataset_provenance(opt, train_root) != dataset_provenance:
+            raise ValueError('Train/validation dataset files changed during bootstrap warmup')
+        if dataset_provenance is not None and ({'stage0_sha256': sha256_file(opt.stage0_checkpoint),
+                                                'initial_mesh_sha256': sha256_file(opt.mesh)} != assets_on_load):
+            raise ValueError('Stage 0 checkpoint or initial mesh changed during bootstrap warmup')
         topology = capture_topology(trainer.model)
         bootstrap = {'stage': 1, 'model': copy.deepcopy(trainer.model.state_dict()), 'stage1_topology': topology,
                      'global_step': trainer.global_step, 'bootstrap_steps': steps, 'training_indices': indices,
@@ -202,6 +220,8 @@ def run_ppo_bootstrap(trainer, train_data, val_data):
                      'scaler': trainer.scaler.state_dict(), 'bootstrap_seconds': time.perf_counter() - started}
         from nerf.refinement_scaler import precision_info
         bootstrap['precision'] = precision_info(trainer)
+        if dataset_provenance is not None:
+            bootstrap['dataset_provenance'] = dataset_provenance
         if getattr(opt, 'stage1_uv_joint', False):
             from nerf.uv_refinement import capture_uv_state
             bootstrap['uv_state'] = capture_uv_state(trainer.model)
