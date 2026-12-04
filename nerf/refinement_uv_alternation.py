@@ -110,8 +110,10 @@ def _reference(vertices, faces, uv_det):
     return torch.linalg.inv(local * scale), cross / cross.sum()
 
 
-def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1., gradient_diagnostics=False, rgb_tolerance=None, fallback_ratio=None):
+def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1., gradient_diagnostics=False, rgb_tolerance=None, fallback_ratio=None, solver='adam'):
     """Optimize only UV coordinates using frozen training-view RGB weights."""
+    if solver not in ('adam', 'lbfgs') or (solver == 'lbfgs' and rgb_loss is not None):
+        raise ValueError('L-BFGS supports the distortion-only objective')
     if rgb_tolerance is not None and (rgb_loss is None or not np.isfinite(rgb_tolerance) or rgb_tolerance < 0):
         raise ValueError('RGB tolerance requires an RGB objective and a finite nonnegative value')
     if fallback_ratio is not None and (rgb_tolerance is None or not np.isfinite(fallback_ratio) or fallback_ratio < 1):
@@ -131,7 +133,7 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
     scale = float(np.median(positive)) if len(positive) else 1.
     weights = 1 + np.where(valid, np.clip(means / max(scale, 1e-12), 0, 4), 0)
     record = {
-        'version': UV_ALTERNATION_VERSION, 'objective_mode': 'rgb_distortion' if rgb_loss else 'distortion',
+        'version': UV_ALTERNATION_VERSION, 'solver': solver, 'objective_mode': 'rgb_distortion' if rgb_loss else 'distortion',
         'distortion_weight': distortion_weight, 'rgb_nonincrease_tolerance': rgb_tolerance,
         'fallback_distortion_max_ratio': fallback_ratio, 'fallback_attempted': 0, 'fallback_accepted': 0,
         'fallback_rejected': 0, 'attempt_losses': [], 'attempted': 0, 'accepted': 0, 'rejected': 0, 'reasons': {},
@@ -182,7 +184,77 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
     record['loss_before'] = initial
     record['energy_before'] = initial['distortion']
     current = initial
+    history = []
+    if solver == 'lbfgs':
+        record['line_search'] = []
+        record['feasibility'] = 'candidate endpoints only; no continuous collision guarantee'
     for _ in range(steps):
+        if solver == 'lbfgs':
+            record['attempted'] += 1
+            before = param.detach().clone()
+            state = copy.deepcopy(history)
+            terms = losses()
+            gradient = torch.autograd.grad(terms[-1], param)[0].detach()
+            gradient[fixed] = 0
+            if not torch.isfinite(gradient).all() or not torch.isfinite(terms[-1]):
+                record['rejected'] += 1
+                record['reasons']['nonfinite_energy_or_gradient'] = 1
+                break
+            q = gradient.clone()
+            scalars = []
+            for delta, change, rho in reversed(history):
+                alpha = rho * (delta * q).sum()
+                scalars.append(alpha)
+                q -= alpha * change
+            if history:
+                delta, change, _ = history[-1]
+                q *= (delta * change).sum() / (change * change).sum()
+            for (delta, change, rho), alpha in zip(history, reversed(scalars)):
+                q += delta * (alpha - rho * (change * q).sum())
+            direction = -q
+            slope = float((gradient * direction).sum())
+            if not np.isfinite(slope) or slope >= 0:
+                record['rejected'] += 1
+                record['reasons']['non_descent_direction'] = 1
+                break
+            search = {'initial_energy': current['objective'], 'directional_derivative': slope, 'candidates': []}
+            record['line_search'].append(search)
+            accepted = False
+            for backtrack in range(12):
+                step_size = lr * (.5 ** backtrack)
+                with torch.no_grad():
+                    param.copy_(before + step_size * direction)
+                    param[fixed] = before[fixed]
+                    candidate = param.detach().cpu().numpy().astype(np.float64)
+                    reason = ('no_uv_coordinate_change' if torch.equal(param, before) else
+                              uv_safety_reason(candidate, corners, ref_det, pinned, reference_uv))
+                    trial = None if reason else numbers(losses())
+                    if reason is None and (trial['objective'] is None or
+                                           trial['objective'] > current['objective'] + 1e-4 * step_size * slope):
+                        reason = 'nonfinite_or_armijo'
+                search['candidates'].append({'step_size': step_size, 'energy': trial['objective'] if trial else None,
+                                             'reason': reason})
+                if reason is None:
+                    accepted = True
+                    break
+            if not accepted:
+                with torch.no_grad():
+                    param.copy_(before)
+                history = state
+                record['rejected'] += 1
+                record['reasons']['no_acceptable_step'] = 1
+                break
+            updated = losses()
+            new_gradient = torch.autograd.grad(updated[-1], param)[0].detach()
+            new_gradient[fixed] = 0
+            delta, change = param.detach() - before, new_gradient - gradient
+            curvature = (delta * change).sum()
+            if torch.isfinite(curvature) and curvature > 1e-12:
+                history.append((delta.clone(), change.clone(), 1. / curvature))
+                history = history[-10:]
+            current = numbers(updated)
+            record['accepted'] += 1
+            continue
         record['attempted'] += 1
         before = param.detach().clone()
         state = copy.deepcopy(optimizer.state_dict())
@@ -356,7 +428,7 @@ def _rgb_objective(trainer, dataset, views):
     return loss
 
 
-def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta, *, objective=None, rgb_tolerance=None, fallback_ratio=None):
+def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta, *, objective=None, rgb_tolerance=None, fallback_ratio=None, solver=None):
     """Matched geometry and appearance phases, with optional UV-only work."""
     from nerf.refinement_multiround import _observe_silhouette
 
@@ -404,11 +476,20 @@ def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex
             uv_record['fixed_parameters_unchanged'] = True
             uv_record['rgb_definition'] = 'white-composited full-image RGB SmoothL1 beta=1, pixel-weighted over training selection views'
         else:
+            fixed = [model.vertices, model.vertices_offsets, model.triangles, model.uv_faces,
+                     *model.uv_appearance.parameters()]
+            fixed_before = [value.detach().clone() for value in fixed]
             uv_record = relax_uv(model, observations, trainer.opt.refine_uv_alternate_steps,
-                                 trainer.opt.refine_uv_alternate_lr)
+                                 trainer.opt.refine_uv_alternate_lr,
+                                 solver=solver or getattr(trainer.opt, 'refine_uv_solver', 'adam'))
+            if not all(torch.equal(value, saved) for value, saved in zip(fixed, fixed_before)):
+                raise RuntimeError('UV solver changed fixed geometry, topology or atlas tensors')
+            uv_record['fixed_parameters_unchanged'] = True
         uv_record['training_views'] = list(views)
         uv_record['stage_seconds'] = time.perf_counter() - uv_started
-        uv_record['optimizer'] = 'fresh local Adam; rejected step restores moments; stage ends before checkpoint'
+        uv_record['optimizer'] = ('fresh local L-BFGS history; rejected candidates restore UV; stage ends before checkpoint'
+                                  if uv_record.get('solver') == 'lbfgs' else
+                                  'fresh local Adam; rejected step restores moments; stage ends before checkpoint')
 
     with _freeze([model.vertices_offsets, *excluded]):
         last = _train_branch(trainer, dataset, indices[pre:], (seed + 1) % 2**32, reset_optimizer=False)

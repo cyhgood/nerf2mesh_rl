@@ -136,6 +136,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
 
     alt_compare = getattr(opt, 'refine_uv_alternation_compare', False)
     rgb_compare = getattr(opt, 'refine_uv_rgb_compare', False)
+    lbfgs_compare = getattr(opt, 'refine_uv_lbfgs_compare', False)
     if alt_compare:
         if (alternation_test_data is None or alternation_test_data.images is None or
                 not 0 <= opt.refine_uv_test_view < len(alternation_test_data.poses)):
@@ -286,6 +287,10 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                 groups += (('fft_ppo_rgb_fallback_uv', 'fft_ppo', True),)
                 report['uv_alternation']['fallback_distortion_max_ratio'] = opt.refine_uv_fallback_distortion_max_ratio
         report['uv_alternation']['rgb_distortion_weight'] = opt.refine_uv_distortion_weight
+    if lbfgs_compare:
+        groups = (('fft_ppo', 'fft_ppo', False), ('fft_ppo_uv', 'fft_ppo', True),
+                  ('fft_ppo_lbfgs_uv', 'fft_ppo', True))
+        report['uv_alternation']['lbfgs_feasibility'] = 'candidate endpoints only; no continuous collision guarantee'
     for group, method, enable_uv in groups:
         branch_started = time.perf_counter()
         restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
@@ -327,7 +332,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                                               selection, vertex_state, policy.candidate_settings['ema_beta'],
                                               objective='rgb_distortion' if group in ('fft_ppo_rgb_uv', 'fft_ppo_rgb_constrained_uv', 'fft_ppo_rgb_fallback_uv') else 'distortion',
                                               rgb_tolerance=opt.refine_uv_rgb_tolerance if group in ('fft_ppo_rgb_constrained_uv', 'fft_ppo_rgb_fallback_uv') else None,
-                                              fallback_ratio=opt.refine_uv_fallback_distortion_max_ratio if group == 'fft_ppo_rgb_fallback_uv' else None)
+                                              fallback_ratio=opt.refine_uv_fallback_distortion_max_ratio if group == 'fft_ppo_rgb_fallback_uv' else None,
+                                              solver='lbfgs' if group == 'fft_ppo_lbfgs_uv' else 'adam')
                 uv_record = phases['uv']
             else:
                 _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],

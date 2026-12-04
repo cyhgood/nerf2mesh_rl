@@ -229,3 +229,23 @@ def test_fallback_unsafe_candidate_restores_state():
     assert result['fallback_rejected'] == 1
     assert result['reasons']['uv_triangle_overlap'] == 1
     torch.testing.assert_close(model.uv_vertices, original, rtol=0, atol=0)
+
+
+def test_lbfgs_backtracking_accepts_safe_decrease_and_rolls_back_rejected_steps():
+    model = fan()
+    initial = model.uv_vertices.clone()
+    result = relax_uv(model, [(np.array([0, 1]), np.array([.1, .4]))], 2, .01, solver='lbfgs')
+    assert result['accepted'] > 0
+    assert result['energy_after'] < result['energy_before']
+    assert result['line_search'][0]['candidates'][-1]['reason'] is None
+    assert 'endpoints only' in result['feasibility']
+    torch.testing.assert_close(model.uv_vertices[:4], initial[:4], rtol=0, atol=0)
+
+    model = fan()
+    with mock.patch('nerf.refinement_uv_alternation.uv_safety_reason',
+                    side_effect=[None] + ['uv_triangle_overlap'] * 12):
+        rejected = relax_uv(model, [], 1, .01, solver='lbfgs')
+    assert rejected['reasons'] == {'no_acceptable_step': 1}
+    assert len(rejected['line_search'][0]['candidates']) == 12
+    assert all(row['reason'] == 'uv_triangle_overlap' for row in rejected['line_search'][0]['candidates'])
+    torch.testing.assert_close(model.uv_vertices, initial, rtol=0, atol=0)

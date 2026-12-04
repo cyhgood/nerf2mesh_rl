@@ -441,7 +441,7 @@ class UVPPOTest(unittest.TestCase):
 
             accepted = {'attempted': 1, 'accepted': 1, 'rejected': 0, 'reasons': {}}
             with mock.patch('nerf.refinement_uv_repair.repair_uv_layout', side_effect=fake_repair), \
-                 mock.patch('nerf.refinement_uv_alternation.relax_uv', side_effect=lambda *args: dict(accepted)):
+                 mock.patch('nerf.refinement_uv_alternation.relax_uv', side_effect=lambda *args, **kwargs: dict(accepted)):
                 repaired = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
             repaired_path = Path(repaired['uv_initial_repair']['checkpoint'])
             self.assertEqual(repaired['actor_bootstrap_sha256'], file_sha256(bootstrap_path))
@@ -451,6 +451,17 @@ class UVPPOTest(unittest.TestCase):
             self.assertEqual(repaired['uv_update_failures'], [])
             self.assertTrue(all(branch['initial_state_sha256'] == repaired['branches']['fft_ppo']['initial_state_sha256']
                                 for branch in repaired['branches'].values()))
+
+            opt.refine_uv_lbfgs_compare = True
+            opt.refine_experiment_output = os.path.join(root, 'alternation-lbfgs')
+            with mock.patch('nerf.refinement_uv_repair.repair_uv_layout', side_effect=fake_repair), \
+                 mock.patch('nerf.refinement_uv_alternation.relax_uv',
+                            side_effect=lambda *args, **kwargs: dict(accepted, solver=kwargs.get('solver', 'adam'))):
+                lbfgs_report = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            self.assertEqual(set(lbfgs_report['branches']), {'fft_ppo', 'fft_ppo_uv', 'fft_ppo_lbfgs_uv'})
+            self.assertEqual(lbfgs_report['branches']['fft_ppo_lbfgs_uv']['final']['uv_stage']['solver'], 'lbfgs')
+            self.assertTrue(lbfgs_report['branches']['fft_ppo_lbfgs_uv']['final']['uv_stage']['fixed_parameters_unchanged'])
+            opt.refine_uv_lbfgs_compare = False
 
             opt.refine_uv_rgb_compare = True
             opt.refine_uv_distortion_weight = .01

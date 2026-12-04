@@ -220,6 +220,9 @@ if __name__ == '__main__':
     parser.add_argument('--refine_uv_rgb_fallback', action='store_true',
                         help='try RGB descent after a candidate is rejected for RGB increase')
     parser.add_argument('--refine_uv_fallback_distortion_max_ratio', type=float, default=1.01)
+    parser.add_argument('--refine_uv_solver', choices=('adam', 'lbfgs'), default='adam')
+    parser.add_argument('--refine_uv_lbfgs_compare', action='store_true',
+                        help='compare fixed RL controls with Adam and L-BFGS UV updates')
     parser.add_argument('--refine_uv_rgb_compare', action='store_true',
                         help='compare UV-off, distortion and RGB-distortion controls on a repaired bootstrap')
     parser.add_argument('--refine_uv_alternation_compare', action='store_true',
@@ -257,6 +260,13 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.refine_uv_lbfgs_compare:
+        if opt.refine_uv_rgb_compare:
+            parser.error('Choose one UV comparison mode')
+        opt.refine_uv_alternation_compare = True
+        opt.refine_uv_repair_initial = True
+    if opt.refine_uv_solver == 'lbfgs' and (opt.refine_uv_objective != 'distortion' or opt.refine_uv_alternate_steps <= 0):
+        parser.error('L-BFGS requires a positive number of distortion-only UV steps')
     if opt.refine_uv_rgb_compare:
         opt.refine_uv_alternation_compare = True
         opt.refine_uv_repair_initial = True

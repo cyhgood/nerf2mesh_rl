@@ -759,3 +759,31 @@ and rejection reason. An accepted fallback retains the restored Adam
 state. Existing validation metrics, fixed-view PSNR and crop paths are
 reported for the new arm. No acceptable candidate leaves the UV state
 unchanged and is reported as a failed UV update.
+
+#### L-BFGS distortion-only short comparison
+
+Use `--refine_uv_lbfgs_compare` with the shared source bootstrap and
+fixed test crop from the UV alternation command, in a new output directory.
+Set `--refine_multibranch_rounds 1 --refine_experiment_steps 20
+--refine_face_budget 64`. The three arms are fixed RL without UV updates,
+fixed RL with the existing Adam distortion update, and fixed RL with
+L-BFGS. All use the same repaired bootstrap and training schedule. The
+L-BFGS phase uses the same frozen training-view RGB face weights and
+weighted symmetric Dirichlet energy as the Adam distortion phase.
+`--refine_uv_alternate_steps` sets its maximum outer iterations and
+`--refine_uv_alternate_lr` sets the initial line-search step.
+
+The solver uses up to ten L-BFGS curvature pairs and Armijo backtracking
+with at most 12 candidate step lengths. Each candidate is checked for
+atlas bounds, orientation, degeneracy, seam constraints and overlap.
+The report records each step length, energy and rejection reason. A failed
+search restores the pre-search UVs and history. Geometry, UV indices and
+both atlas tensors are checked unchanged during the UV phase. Per-round
+reports include UV attempts, accepted and rejected steps, stage times,
+validation metrics and fixed test image paths.
+
+This checks candidate endpoints only and provides no continuous
+feasibility guarantee. It does not implement the paper's IPC barrier.
+The full paper's Section 4.4 remained inaccessible through the execution
+environment's file and network limits, as recorded above. This is an
+adaptation of the requested solver rather than a claim of full reproduction.
