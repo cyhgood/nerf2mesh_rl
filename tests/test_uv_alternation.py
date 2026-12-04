@@ -163,3 +163,37 @@ def test_rejected_gradient_step_has_no_accepted_displacement():
     assert result['rejected'] == 1
     assert diagnostic['rgb_dot_accepted_displacement'] is None
     assert diagnostic['distortion_dot_accepted_displacement'] is None
+
+
+def test_rgb_nonincrease_rejects_despite_falling_joint_objective():
+    objective = lambda uv: .01 * uv[4, 0]
+    baseline, constrained = fan(), fan()
+    initial = constrained.uv_vertices.clone()
+    unguarded = relax_uv(baseline, [], 1, .005, rgb_loss=objective, distortion_weight=1.)
+    assert unguarded['accepted'] == 1
+    assert unguarded['loss_after']['objective'] < unguarded['loss_before']['objective']
+    assert unguarded['loss_after']['rgb'] > unguarded['loss_before']['rgb']
+    with mock.patch.object(torch.optim.Adam, 'load_state_dict', autospec=True) as rollback:
+        guarded = relax_uv(constrained, [], 1, .005, rgb_loss=objective,
+                           distortion_weight=1., rgb_tolerance=0.)
+    assert guarded['reasons'] == {'rgb_loss_increased': 1}
+    assert guarded['accepted'] == 0 and guarded['rejected'] == 1
+    assert guarded['loss_after'] == guarded['loss_before']
+    assert rollback.call_args.args[1]['state'] == {}
+    torch.testing.assert_close(constrained.uv_vertices, initial, atol=0, rtol=0)
+
+    allowed = relax_uv(fan(), [], 1, .005, rgb_loss=objective,
+                       distortion_weight=1., rgb_tolerance=.001)
+    assert allowed['accepted'] == 1
+    assert allowed['rgb_nonincrease_tolerance'] == .001
+
+
+def test_rgb_nonincrease_allows_improvement_and_rejects_invalid_tolerances():
+    import pytest
+    result = relax_uv(fan(), [], 1, .005, rgb_loss=lambda uv: (uv[4, 0] - .7).square(),
+                      distortion_weight=.001, rgb_tolerance=0.)
+    assert result['accepted'] == 1
+    assert result['loss_after']['rgb'] < result['loss_before']['rgb']
+    for bad in (-1., float('nan')):
+        with pytest.raises(ValueError, match='tolerance'):
+            relax_uv(fan(), [], 1, .005, rgb_loss=lambda uv: uv.sum(), rgb_tolerance=bad)

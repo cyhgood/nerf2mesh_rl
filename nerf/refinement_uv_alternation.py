@@ -110,8 +110,10 @@ def _reference(vertices, faces, uv_det):
     return torch.linalg.inv(local * scale), cross / cross.sum()
 
 
-def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1., gradient_diagnostics=False):
+def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1., gradient_diagnostics=False, rgb_tolerance=None):
     """Optimize only UV coordinates using frozen training-view RGB weights."""
+    if rgb_tolerance is not None and (rgb_loss is None or not np.isfinite(rgb_tolerance) or rgb_tolerance < 0):
+        raise ValueError('RGB tolerance requires an RGB objective and a finite nonnegative value')
     started = time.perf_counter()
     reference_uv = model.uv_vertices.detach().cpu().numpy().astype(np.float64)
     corners = model.uv_faces.detach().cpu().numpy()
@@ -128,7 +130,7 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
     weights = 1 + np.where(valid, np.clip(means / max(scale, 1e-12), 0, 4), 0)
     record = {
         'version': UV_ALTERNATION_VERSION, 'objective_mode': 'rgb_distortion' if rgb_loss else 'distortion',
-        'distortion_weight': distortion_weight, 'attempt_losses': [], 'attempted': 0, 'accepted': 0, 'rejected': 0, 'reasons': {},
+        'distortion_weight': distortion_weight, 'rgb_nonincrease_tolerance': rgb_tolerance, 'attempt_losses': [], 'attempted': 0, 'accepted': 0, 'rejected': 0, 'reasons': {},
         'weight_source': 'training selection views, current render mean per-face RGB SmoothL1; 1 + clip(error / positive median, 0, 4)',
         'energy': 'sum normalized 3D area times weight times (||J||_F^2 + ||J^-1||_F^2)',
         'valid_pixels': int(pixels[valid].sum()), 'observed_faces': int(valid.sum()),
@@ -231,6 +233,12 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
                         updated = attempt['candidate']['objective']
                         if updated is None or updated > current['objective']:
                             reason = 'nonfinite_or_increased_objective'
+                        elif rgb_tolerance is not None:
+                            candidate_rgb, old_rgb = attempt['candidate']['rgb'], current['rgb']
+                            if candidate_rgb is None or old_rgb is None:
+                                reason = 'nonfinite_rgb_loss'
+                            elif candidate_rgb > old_rgb + rgb_tolerance:
+                                reason = 'rgb_loss_increased'
         except RuntimeError as error:
             if not rgb_loss:
                 raise
@@ -300,7 +308,7 @@ def _rgb_objective(trainer, dataset, views):
     return loss
 
 
-def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta, *, objective=None):
+def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta, *, objective=None, rgb_tolerance=None):
     """Matched geometry and appearance phases, with optional UV-only work."""
     from nerf.refinement_multiround import _observe_silhouette
 
@@ -330,7 +338,11 @@ def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex
                                          trainer.opt.refine_uv_alternate_lr,
                                          rgb_loss=_rgb_objective(trainer, dataset, views),
                                          distortion_weight=trainer.opt.refine_uv_distortion_weight,
-                                         gradient_diagnostics=getattr(trainer.opt, 'refine_uv_gradient_diagnostics', False))
+                                         gradient_diagnostics=getattr(trainer.opt, 'refine_uv_gradient_diagnostics', False),
+                                         rgb_tolerance=(rgb_tolerance if rgb_tolerance is not None else
+                                                        getattr(trainer.opt, 'refine_uv_rgb_tolerance', 0.)
+                                                        if getattr(trainer.opt, 'refine_uv_rgb_nonincrease', False) and
+                                                        not getattr(trainer.opt, 'refine_uv_rgb_compare', False) else None))
                 except RuntimeError as error:
                     uv_record = {'objective_mode': objective, 'attempted': 0, 'accepted': 0, 'rejected': 0,
                                  'reasons': {}, 'skipped': 'rgb_uv_runtime_error', 'error': str(error),

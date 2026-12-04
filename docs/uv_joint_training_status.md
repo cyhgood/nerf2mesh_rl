@@ -714,3 +714,23 @@ Zero norms produce a null ratio or cosine. The same attempt records before
 and candidate losses; stage `loss_before` and `loss_after` summarize
 accepted states. Each branch's `test.images` contains the relative paths
 for the shared target, rendered and absolute-error crops.
+
+#### Training RGB nonincrease
+
+Add `--refine_uv_rgb_nonincrease --refine_uv_rgb_tolerance 1e-6` to
+the RGB UV comparison. The additional `fft_ppo_rgb_constrained_uv` arm
+shares its repaired bootstrap and schedule with the existing UV-off,
+distortion-only and unconstrained RGB-plus-distortion arms. To reproduce
+the short run, set `--refine_multibranch_rounds 1
+--refine_experiment_steps 20 --refine_face_budget 64
+--refine_uv_alternate_steps 2` and keep the same preselected test crop.
+
+Each proposed step must pass UV safety and nonincreasing combined loss.
+Its training-view full-frame RGB Smooth L1 must also be no greater than
+the pre-step value plus the configured absolute tolerance. Both evaluations
+use the same selection views, white background and configured color space.
+An RGB increase exceeding the tolerance is recorded as `rgb_loss_increased`
+and restores UVs and temporary Adam state. The tolerance is never adjusted.
+Losses, attempted and accepted steps, displacement, held-out metrics and test
+images are retained in the existing report. A UV-on arm with no accepted
+updates is recorded in `uv_update_failures` and the command exits with an error.

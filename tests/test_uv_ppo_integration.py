@@ -472,6 +472,21 @@ class UVPPOTest(unittest.TestCase):
                                 for branch in rgb_branches.values()))
             self.assertIn('test_psnr', rgb_report['quality_gain_vs_rl_no_uv']['fft_ppo_rgb_uv'])
 
+            opt.refine_uv_rgb_nonincrease = True
+            opt.refine_uv_rgb_tolerance = 1e-6
+            opt.refine_experiment_output = os.path.join(root, 'alternation-constrained')
+            with mock.patch('nerf.refinement_uv_repair.repair_uv_layout', side_effect=fake_repair), \
+                 mock.patch('nerf.refinement_uv_alternation.relax_uv', side_effect=simulate_uv) as calls:
+                guarded_report = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            self.assertIn('fft_ppo_rgb_constrained_uv', guarded_report['branches'])
+            self.assertEqual(guarded_report['uv_alternation']['rgb_nonincrease_tolerance'], 1e-6)
+            self.assertEqual(sum(call.kwargs.get('rgb_tolerance') == 1e-6 for call in calls.call_args_list), 3)
+            self.assertEqual(sum(call.kwargs.get('rgb_tolerance') is None and 'rgb_loss' in call.kwargs
+                                 for call in calls.call_args_list), 3)
+            starts = [branch['initial_state_sha256'] for branch in guarded_report['branches'].values()]
+            self.assertTrue(all(start == starts[0] for start in starts))
+
+
             from nerf.refinement_uv_repair import UVRepairError
             opt.refine_experiment_output = os.path.join(root, 'repair-diagnostic-failure')
             failure = UVRepairError('degenerate_uv', {'attempts': [{'issue': 'degenerate_uv'}]})

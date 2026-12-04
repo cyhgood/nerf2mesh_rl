@@ -279,6 +279,9 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
     if rgb_compare:
         groups = (('no_refine', 'no_refine', False), ('fft_ppo', 'fft_ppo', False),
                   ('fft_ppo_uv', 'fft_ppo', True), ('fft_ppo_rgb_uv', 'fft_ppo', True))
+        if getattr(opt, 'refine_uv_rgb_nonincrease', False):
+            groups += (('fft_ppo_rgb_constrained_uv', 'fft_ppo', True),)
+            report['uv_alternation']['rgb_nonincrease_tolerance'] = opt.refine_uv_rgb_tolerance
         report['uv_alternation']['rgb_distortion_weight'] = opt.refine_uv_distortion_weight
     for group, method, enable_uv in groups:
         branch_started = time.perf_counter()
@@ -319,7 +322,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             if alt_compare:
                 phases = train_uv_alternating(trainer, train_data, indices, seed, enable_uv,
                                               selection, vertex_state, policy.candidate_settings['ema_beta'],
-                                              objective='rgb_distortion' if group == 'fft_ppo_rgb_uv' else 'distortion')
+                                              objective='rgb_distortion' if group in ('fft_ppo_rgb_uv', 'fft_ppo_rgb_constrained_uv') else 'distortion',
+                                              rgb_tolerance=opt.refine_uv_rgb_tolerance if group == 'fft_ppo_rgb_constrained_uv' else None)
                 uv_record = phases['uv']
             else:
                 _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],
@@ -387,7 +391,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         base_metrics = baseline['final']['metrics']['overall']
         base_psnr = baseline['test']['psnr']
         gains = {}
-        for name in ('fft_ppo_uv', 'fft_ppo_rgb_uv'):
+        for name in (name for name, _, enabled in groups if enabled):
             branch = report['branches'][name]
             metrics = branch['final']['metrics']['overall']
             gains[name] = {key: base_metrics[key] - metrics[key]
