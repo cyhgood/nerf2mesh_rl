@@ -58,3 +58,72 @@ def test_uv_step_decreases_energy_and_rejected_adam_step_rolls_back():
     assert result['rejected'] == 1
     assert result['reasons'] == {'uv_triangle_overlap': 1}
     torch.testing.assert_close(model.uv_vertices, uv, rtol=0, atol=0)
+
+
+def test_rgb_objective_backpropagates_through_atlas_sampling_and_keeps_fixed_state():
+    from nerf.refinement_uv_alternation import _freeze, _rgb_objective
+    from nerf.uv_refinement import UVAppearance, shade_uv_fragments
+
+    model = fan()
+    model.vertices_offsets.requires_grad_(True)
+    model.uv_appearance = UVAppearance(8, 8)
+    with torch.no_grad():
+        model.uv_appearance.base_logits.copy_(torch.linspace(-2., 2., 8).view(1, 1, 1, 8).expand(1, 3, 8, 8))
+        model.uv_appearance.direction_coefficients.fill_(.125)
+    raster = torch.tensor([[[[.2, .3, 0., 1.]]]])
+    direction = torch.tensor([[[1., 0., 0.]]])
+
+    def interpolate(values, raster, faces):
+        return (values[0, faces.long()[0]] * torch.tensor([[.2], [.3], [.5]])).sum(0).reshape(1, 1, 1, 2), None
+
+    def evaluate(data):
+        rgb = shade_uv_fragments(model.uv_appearance, model.uv_vertices, model.uv_faces, raster, direction, interpolate)
+        return rgb, None, torch.full_like(rgb, .9), None
+
+    trainer = SimpleNamespace(model=model, eval_step=evaluate)
+    dataset = SimpleNamespace(collate=lambda views: {'H': 1, 'W': 1, 'images': torch.ones(1, 4)})
+    uv = model.uv_vertices.clone()
+    fixed = [model.vertices_offsets, *model.uv_appearance.parameters()]
+    expected = [tensor.detach().clone() for tensor in fixed]
+    rgb_loss = _rgb_objective(trainer, dataset, [0])
+    with _freeze(fixed):
+        result = relax_uv(model, [(np.array([0]), np.array([.2]))], 2, .005,
+                          rgb_loss=rgb_loss, distortion_weight=.001)
+    assert result['accepted'] > 0
+    assert result['attempt_losses'][0]['rgb_gradient_max_abs'] > 0
+    assert result['loss_after']['rgb'] < result['loss_before']['rgb']
+    assert result['loss_after']['objective'] < result['loss_before']['objective']
+    assert result['uv_displacement']['changed_vertices'] == 1
+    for tensor, before in zip(fixed, expected):
+        torch.testing.assert_close(tensor, before, atol=0, rtol=0)
+        assert tensor.grad is None
+    torch.testing.assert_close(model.uv_vertices[:4], uv[:4], atol=0, rtol=0)
+
+
+def test_rgb_disconnected_rejects_without_uv_change():
+    model = fan()
+    before = model.uv_vertices.clone()
+    result = relax_uv(model, [], 1, .01, rgb_loss=lambda uv: torch.tensor(.1), distortion_weight=.01)
+    assert result['reasons'] == {'rgb_uv_gradient_disconnected': 1}
+    assert result['accepted'] == 0
+    torch.testing.assert_close(model.uv_vertices, before, atol=0, rtol=0)
+
+
+def test_rgb_failure_during_candidate_render_restores_uv_and_adam():
+    model = fan()
+    before = model.uv_vertices.clone()
+    calls = 0
+
+    def render_loss(uv):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RuntimeError('test renderer failure')
+        return (uv[4, 0] - .6).square()
+
+    with mock.patch.object(torch.optim.Adam, 'load_state_dict', autospec=True) as rollback:
+        result = relax_uv(model, [], 1, .005, rgb_loss=render_loss, distortion_weight=.001)
+    assert result['attempted'] == result['rejected'] == 1
+    assert result['reasons'] == {'rgb_uv_runtime_error': 1}
+    assert rollback.call_args.args[1]['state'] == {}
+    torch.testing.assert_close(model.uv_vertices, before, atol=0, rtol=0)

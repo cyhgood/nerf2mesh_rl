@@ -632,6 +632,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_ppo_bootstrap_steps', 'stage1_short_compare', 'refine_texture_observation', 'refine_fft_cutoff', 'refine_fft_detail',
                         'refine_uv_atlas_compare', 'refine_uv_perceptual_metrics', 'refine_uv_alternate_steps',
                         'refine_uv_pre_steps', 'refine_uv_alternate_lr', 'refine_uv_alternation_compare',
+                        'refine_uv_objective', 'refine_uv_distortion_weight', 'refine_uv_rgb_compare',
                         'refine_uv_test_view', 'refine_uv_test_crop', 'refine_uv_repair_initial',
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit'}
@@ -643,6 +644,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         from nerf.refinement_uv_alternation import UV_ALTERNATION_VERSION
         config['uv_alternation'] = {'version': UV_ALTERNATION_VERSION, 'steps': alternate,
                                     'pre_steps': opt.refine_uv_pre_steps, 'lr': opt.refine_uv_alternate_lr}
+        if getattr(opt, 'refine_uv_objective', 'distortion') == 'rgb_distortion':
+            config['uv_alternation'].update(objective='rgb_distortion_v1',
+                                            distortion_weight=opt.refine_uv_distortion_weight)
     carried_policy = episode['policy'] if episode is not None else None
     if getattr(opt, 'lambda_stage1_depth', 0) > 0:
         from nerf.stage1_depth import Stage1DepthSource

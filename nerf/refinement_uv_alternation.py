@@ -110,7 +110,7 @@ def _reference(vertices, faces, uv_det):
     return torch.linalg.inv(local * scale), cross / cross.sum()
 
 
-def relax_uv(model, observations, steps, lr):
+def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight=1.):
     """Optimize only UV coordinates using frozen training-view RGB weights."""
     started = time.perf_counter()
     reference_uv = model.uv_vertices.detach().cpu().numpy().astype(np.float64)
@@ -127,7 +127,8 @@ def relax_uv(model, observations, steps, lr):
     scale = float(np.median(positive)) if len(positive) else 1.
     weights = 1 + np.where(valid, np.clip(means / max(scale, 1e-12), 0, 4), 0)
     record = {
-        'version': UV_ALTERNATION_VERSION, 'attempted': 0, 'accepted': 0, 'rejected': 0, 'reasons': {},
+        'version': UV_ALTERNATION_VERSION, 'objective_mode': 'rgb_distortion' if rgb_loss else 'distortion',
+        'distortion_weight': distortion_weight, 'attempt_losses': [], 'attempted': 0, 'accepted': 0, 'rejected': 0, 'reasons': {},
         'weight_source': 'training selection views, current render mean per-face RGB SmoothL1; 1 + clip(error / positive median, 0, 4)',
         'energy': 'sum normalized 3D area times weight times (||J||_F^2 + ||J^-1||_F^2)',
         'valid_pixels': int(pixels[valid].sum()), 'observed_faces': int(valid.sum()),
@@ -156,40 +157,83 @@ def relax_uv(model, observations, steps, lr):
     weight = area * torch.as_tensor(weights, device=param.device)
     optimizer = torch.optim.Adam([param], lr=lr)
 
-    def energy():
+    def losses():
         jacobian = inv @ _edges(param.double()[faces])
-        return (weight * jacobian.square().sum((1, 2)) * (1 + _det(jacobian).square().reciprocal())).sum()
+        distortion = (weight * jacobian.square().sum((1, 2)) *
+                      (1 + _det(jacobian).square().reciprocal())).sum()
+        rgb = rgb_loss(param) if rgb_loss else None
+        weighted = distortion_weight * distortion
+        return rgb, distortion, weighted, weighted + rgb if rgb is not None else weighted
 
-    value = float(energy().detach())
-    record['energy_before'] = value if np.isfinite(value) else None
+    def numbers(terms):
+        keys = ('rgb', 'distortion', 'weighted_distortion', 'objective')
+        values = [float(term.detach()) if term is not None else None for term in terms]
+        return {key: value if value is not None and np.isfinite(value) else None
+                for key, value in zip(keys, values)}
+
+    with torch.no_grad():
+        initial = numbers(losses())
+    record['loss_before'] = initial
+    record['energy_before'] = initial['distortion']
+    current = initial
     for _ in range(steps):
         record['attempted'] += 1
         before = param.detach().clone()
         state = copy.deepcopy(optimizer.state_dict())
         optimizer.zero_grad()
-        energy().backward()
-        with torch.no_grad():
-            param.grad[fixed] = 0
-            optimizer.step()
-            param[fixed] = before[fixed]
-            candidate = param.detach().cpu().numpy().astype(np.float64)
-            reason = ('no_uv_coordinate_change' if torch.equal(param, before) else
-                      uv_safety_reason(candidate, corners, ref_det, pinned, reference_uv))
+        attempt = {'before': current, 'candidate': None, 'rgb_gradient_max_abs': None}
+        record['attempt_losses'].append(attempt)
+        reason = None
+        try:
+            terms = losses()
+            if current['objective'] is None:
+                reason = 'nonfinite_initial_objective'
+            elif rgb_loss:
+                rgb = terms[0]
+                gradient = torch.autograd.grad(rgb, param, retain_graph=True, allow_unused=True)[0] if rgb.requires_grad else None
+                if gradient is None:
+                    reason = 'rgb_uv_gradient_disconnected'
+                elif not torch.isfinite(gradient[~fixed]).all():
+                    reason = 'nonfinite_rgb_uv_gradient'
+                else:
+                    attempt['rgb_gradient_max_abs'] = gradient[~fixed].abs().max().item()
+                    if attempt['rgb_gradient_max_abs'] == 0:
+                        reason = 'zero_rgb_uv_gradient'
             if reason is None:
-                updated = float(energy())
-                if not np.isfinite(updated) or updated > value:
-                    reason = 'nonfinite_or_increased_energy'
-            if reason:
+                terms[-1].backward()
+                with torch.no_grad():
+                    param.grad[fixed] = 0
+                    optimizer.step()
+                    param[fixed] = before[fixed]
+                    candidate = param.detach().cpu().numpy().astype(np.float64)
+                    reason = ('no_uv_coordinate_change' if torch.equal(param, before) else
+                              uv_safety_reason(candidate, corners, ref_det, pinned, reference_uv))
+                    if reason is None:
+                        attempt['candidate'] = numbers(losses())
+                        updated = attempt['candidate']['objective']
+                        if updated is None or updated > current['objective']:
+                            reason = 'nonfinite_or_increased_objective'
+        except RuntimeError as error:
+            if not rgb_loss:
+                raise
+            reason = 'rgb_uv_runtime_error'
+            attempt['error'] = str(error)
+        attempt['rejection_reason'] = reason
+        if reason:
+            with torch.no_grad():
                 param.copy_(before)
-                optimizer.load_state_dict(state)
-                record['rejected'] += 1
-                record['reasons'][reason] = record['reasons'].get(reason, 0) + 1
-                # Restored Adam would propose the same rejected step.
-                break
-            value = updated
-            record['accepted'] += 1
+            optimizer.load_state_dict(state)
+            record['rejected'] += 1
+            record['reasons'][reason] = record['reasons'].get(reason, 0) + 1
+            break
+        current = attempt['candidate']
+        record['accepted'] += 1
     model.uv_vertices = param.detach()
-    record['energy_after'] = value if np.isfinite(value) else None
+    displacement = np.linalg.norm(model.uv_vertices.cpu().numpy() - reference_uv, axis=1)
+    record['uv_displacement'] = {'changed_vertices': int(np.count_nonzero(displacement)),
+                                 'max': float(displacement.max()), 'mean_movable': float(displacement[~pinned].mean())}
+    record['loss_after'] = current
+    record['energy_after'] = current['distortion']
     record['seconds'] = time.perf_counter() - started
     return record
 
@@ -207,7 +251,33 @@ def _freeze(parameters):
             parameter.requires_grad_(trainable)
 
 
-def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta):
+def _rgb_objective(trainer, dataset, views):
+    if not views:
+        raise ValueError('RGB-driven UV requires training selection views')
+    model = trainer.model
+
+    def loss(uv):
+        original = model.uv_vertices
+        # Use a plain differentiable tensor so nn.Module never registers it
+        # as a model parameter or inserts it into the mesh optimizer.
+        model.uv_vertices = uv.view_as(uv)
+        try:
+            sums, count = [], 0
+            for view in views:
+                data = dataset.collate([view])
+                data['images'] = data['images'].reshape(data['H'], data['W'], -1).clone()
+                prediction, _, target, _ = trainer.eval_step(data)
+                errors = torch.nn.functional.smooth_l1_loss(prediction.float(), target.float(), reduction='none')
+                sums.append(errors.sum())
+                count += errors.numel()
+            return torch.stack(sums).sum() / count
+        finally:
+            model.uv_vertices = original
+
+    return loss
+
+
+def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex_state, ema_beta, *, objective=None):
     """Matched geometry and appearance phases, with optional UV-only work."""
     from nerf.refinement_multiround import _observe_silhouette
 
@@ -224,8 +294,30 @@ def train_uv_alternating(trainer, dataset, indices, seed, enabled, views, vertex
     if enabled:
         uv_started = time.perf_counter()
         observations = _observe_silhouette(trainer, dataset, views, training_dataset=True)
-        uv_record = relax_uv(trainer.model, observations, trainer.opt.refine_uv_alternate_steps,
-                             trainer.opt.refine_uv_alternate_lr)
+        objective = objective or getattr(trainer.opt, 'refine_uv_objective', 'distortion')
+        if objective == 'rgb_distortion':
+            def fixed_state():
+                return (model.vertices, model.vertices_offsets, model.triangles, model.uv_faces,
+                        *model.uv_appearance.parameters())
+
+            before = [tensor.detach().clone() for tensor in fixed_state()]
+            with _freeze(list(model.parameters())):
+                try:
+                    uv_record = relax_uv(model, observations, trainer.opt.refine_uv_alternate_steps,
+                                         trainer.opt.refine_uv_alternate_lr,
+                                         rgb_loss=_rgb_objective(trainer, dataset, views),
+                                         distortion_weight=trainer.opt.refine_uv_distortion_weight)
+                except RuntimeError as error:
+                    uv_record = {'objective_mode': objective, 'attempted': 0, 'accepted': 0, 'rejected': 0,
+                                 'reasons': {}, 'skipped': 'rgb_uv_runtime_error', 'error': str(error),
+                                 'seconds': time.perf_counter() - uv_started}
+            if not all(torch.equal(tensor, saved) for tensor, saved in zip(fixed_state(), before)):
+                raise RuntimeError('RGB-driven UV changed fixed geometry, UV indices or atlas tensors')
+            uv_record['fixed_parameters_unchanged'] = True
+            uv_record['rgb_definition'] = 'white-composited full-image RGB SmoothL1 beta=1, pixel-weighted over training selection views'
+        else:
+            uv_record = relax_uv(model, observations, trainer.opt.refine_uv_alternate_steps,
+                                 trainer.opt.refine_uv_alternate_lr)
         uv_record['training_views'] = list(views)
         uv_record['stage_seconds'] = time.perf_counter() - uv_started
         uv_record['optimizer'] = 'fresh local Adam; rejected step restores moments; stage ends before checkpoint'

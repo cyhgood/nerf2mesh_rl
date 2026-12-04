@@ -668,3 +668,35 @@ that failure and tries the existing full xatlas fallback. A failed fallback
 still produces `uv_repair_diagnostics.json`. Pass the same
 `--refine_uv_alternation_compare --refine_uv_repair_initial` arguments in a
 new output directory to use the local-first flow.
+
+#### RGB-driven UV comparison
+
+For the same short experiment, replace `--refine_uv_alternation_compare`
+with `--refine_uv_rgb_compare` and use a new result directory. The new
+entry enables initial UV repair and compares `fft_ppo` (UV off),
+`fft_ppo_uv` (the original distortion loss), `fft_ppo_rgb_uv` (combined
+loss), and `no_refine` (UV off). All four start from one saved repaired
+bootstrap and use the same view selection, ordered training images,
+step counts and per-round face cap. Set
+`--refine_uv_distortion_weight 0.01` to choose the coefficient of the
+original, frozen per-face weighted symmetric Dirichlet energy in the
+combined arm. The original distortion-only arm retains its unit weight.
+For optional standalone PPO training, use
+`--refine_uv_objective rgb_distortion` with positive UV step settings.
+
+The RGB term is a differentiable, full-frame RGB Smooth L1 (beta 1),
+pixel-weighted over the configured training selection views, with the
+evaluation renderer's white background and configured color space. UVs
+receive the gradient through interpolation and bilinear sampling.
+Geometry, corner indices and both atlas parameters are held fixed and
+checked for exact equality after the combined phase. A trial that changes
+no UVs, disconnects the RGB gradient, fails safety or raises the combined
+objective is rejected. The temporary UV Adam state is rolled back.
+
+Stage reports record raw RGB and distortion loss, weighted distortion,
+combined objective, gradient magnitude, UV displacement, attempt/reject
+counts and wall time. The report separates these from validation metrics
+and test PSNR. Positive values in `quality_gain_vs_rl_no_uv` are held-out
+quality gains over the RL UV-off arm. The fixed test crop in each arm
+uses the same predeclared coordinates. An arm with zero accepted updates
+still gets a report and is marked as a failed UV experiment.

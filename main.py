@@ -210,6 +210,10 @@ if __name__ == '__main__':
     parser.add_argument('--refine_uv_pre_steps', type=int, default=5,
                         help='geometry plus atlas steps within each alternating round')
     parser.add_argument('--refine_uv_alternate_lr', type=float, default=1e-4)
+    parser.add_argument('--refine_uv_objective', choices=('distortion', 'rgb_distortion'), default='distortion')
+    parser.add_argument('--refine_uv_distortion_weight', type=float, default=.01)
+    parser.add_argument('--refine_uv_rgb_compare', action='store_true',
+                        help='compare UV-off, distortion and RGB-distortion controls on a repaired bootstrap')
     parser.add_argument('--refine_uv_alternation_compare', action='store_true',
                         help='run matched RL/no-refine and UV-on/off controls')
     parser.add_argument('--refine_uv_repair_initial', action='store_true',
@@ -245,6 +249,14 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.refine_uv_rgb_compare:
+        opt.refine_uv_alternation_compare = True
+        opt.refine_uv_repair_initial = True
+    if not math.isfinite(opt.refine_uv_distortion_weight) or opt.refine_uv_distortion_weight <= 0:
+        parser.error('--refine_uv_distortion_weight must be finite and positive')
+    if opt.refine_uv_objective == 'rgb_distortion' and (
+            opt.refine_uv_alternate_steps <= 0 or (opt.refine_uv_alternation_compare and not opt.refine_uv_rgb_compare)):
+        parser.error('RGB-distortion requires positive UV steps and --refine_uv_rgb_compare for a fixed comparison')
     if opt.refine_uv_repair_initial and not opt.refine_uv_alternation_compare:
         parser.error('--refine_uv_repair_initial requires --refine_uv_alternation_compare')
     if opt.refine_uv_alternation_compare:

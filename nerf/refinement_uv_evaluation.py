@@ -135,6 +135,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             raise ValueError('UV evaluation requires unique training selection and validation views with ground truth')
 
     alt_compare = getattr(opt, 'refine_uv_alternation_compare', False)
+    rgb_compare = getattr(opt, 'refine_uv_rgb_compare', False)
     if alt_compare:
         if (alternation_test_data is None or alternation_test_data.images is None or
                 not 0 <= opt.refine_uv_test_view < len(alternation_test_data.poses)):
@@ -213,6 +214,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         return metrics, shapes, masks
 
     repair_required = getattr(opt, 'refine_uv_repair_initial', False)
+    if rgb_compare and not repair_required:
+        raise ValueError('RGB UV comparison requires a repaired shared bootstrap')
     if repair_required:
         if not alt_compare:
             raise ValueError('UV bootstrap repair requires the four-arm comparison')
@@ -273,6 +276,10 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                                     'uv_lr': opt.refine_uv_alternate_lr,
                                     'test_view': opt.refine_uv_test_view, 'test_crop_xywh': opt.refine_uv_test_crop,
                                     'test_psnr': 'full-image white-composited RGB PSNR in configured color space'}
+    if rgb_compare:
+        groups = (('no_refine', 'no_refine', False), ('fft_ppo', 'fft_ppo', False),
+                  ('fft_ppo_uv', 'fft_ppo', True), ('fft_ppo_rgb_uv', 'fft_ppo', True))
+        report['uv_alternation']['rgb_distortion_weight'] = opt.refine_uv_distortion_weight
     for group, method, enable_uv in groups:
         branch_started = time.perf_counter()
         restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
@@ -311,7 +318,8 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             uv_record = None
             if alt_compare:
                 phases = train_uv_alternating(trainer, train_data, indices, seed, enable_uv,
-                                              selection, vertex_state, policy.candidate_settings['ema_beta'])
+                                              selection, vertex_state, policy.candidate_settings['ema_beta'],
+                                              objective='rgb_distortion' if group == 'fft_ppo_rgb_uv' else 'distortion')
                 uv_record = phases['uv']
             else:
                 _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],
@@ -374,9 +382,23 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
     if not report['policy_unchanged']:
         raise RuntimeError('Fixed FFT actor changed during evaluation')
     report['elapsed_seconds'] = time.perf_counter() - started_run
+    if rgb_compare:
+        baseline = report['branches']['fft_ppo']
+        base_metrics = baseline['final']['metrics']['overall']
+        base_psnr = baseline['test']['psnr']
+        gains = {}
+        for name in ('fft_ppo_uv', 'fft_ppo_rgb_uv'):
+            branch = report['branches'][name]
+            metrics = branch['final']['metrics']['overall']
+            gains[name] = {key: base_metrics[key] - metrics[key]
+                           if base_metrics[key] is not None and metrics[key] is not None else None
+                           for key in ('rgb_error', 'silhouette_error', 'gradient_error')}
+            psnr = branch['test']['psnr']
+            gains[name]['test_psnr'] = psnr - base_psnr if psnr is not None and base_psnr is not None else None
+        report['quality_gain_vs_rl_no_uv'] = gains
     if repair_required:
-        report['uv_update_failures'] = [name for name in ('no_refine_uv', 'fft_ppo_uv')
-                                        if not report['branches'][name]['uv_updates']['accepted']]
+        report['uv_update_failures'] = [name for name, _, enable_uv in groups
+                                        if enable_uv and not report['branches'][name]['uv_updates']['accepted']]
     _save_json(os.path.join(output, 'uv_short_evaluation.json'), report)
     if repair_required and report['uv_update_failures']:
         raise RuntimeError('Repaired comparison recorded no accepted UV steps in: ' +

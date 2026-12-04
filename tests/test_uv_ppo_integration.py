@@ -452,6 +452,26 @@ class UVPPOTest(unittest.TestCase):
             self.assertTrue(all(branch['initial_state_sha256'] == repaired['branches']['fft_ppo']['initial_state_sha256']
                                 for branch in repaired['branches'].values()))
 
+            opt.refine_uv_rgb_compare = True
+            opt.refine_uv_distortion_weight = .01
+            opt.refine_experiment_output = os.path.join(root, 'alternation-rgb')
+            # Both modes run through the real phase scheduler. Stub only the
+            # UV optimizer here; differentiable sampling has a separate test.
+            def simulate_uv(*args, **kwargs):
+                return dict(accepted, objective_mode='rgb_distortion' if kwargs.get('rgb_loss') else 'distortion')
+            with mock.patch('nerf.refinement_uv_repair.repair_uv_layout', side_effect=fake_repair), \
+                 mock.patch('nerf.refinement_uv_alternation.relax_uv', side_effect=simulate_uv):
+                rgb_report = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            rgb_branches = rgb_report['branches']
+            self.assertEqual(set(rgb_branches), {'fft_ppo', 'fft_ppo_uv', 'fft_ppo_rgb_uv', 'no_refine'})
+            rgb = rgb_branches['fft_ppo_rgb_uv']
+            self.assertTrue(rgb['final']['uv_stage']['fixed_parameters_unchanged'])
+            self.assertEqual(rgb['final']['uv_stage']['objective_mode'], 'rgb_distortion')
+            self.assertEqual(rgb_branches['fft_ppo_uv']['final']['uv_stage']['objective_mode'], 'distortion')
+            self.assertTrue(all(branch['initial_state_sha256'] == rgb['initial_state_sha256']
+                                for branch in rgb_branches.values()))
+            self.assertIn('test_psnr', rgb_report['quality_gain_vs_rl_no_uv']['fft_ppo_rgb_uv'])
+
             from nerf.refinement_uv_repair import UVRepairError
             opt.refine_experiment_output = os.path.join(root, 'repair-diagnostic-failure')
             failure = UVRepairError('degenerate_uv', {'attempts': [{'issue': 'degenerate_uv'}]})
