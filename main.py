@@ -26,6 +26,10 @@ if __name__ == '__main__':
     --mesh_visibility_culling
     '''    
     parser.add_argument('--workspace', type=str, default='workspace') #实验结果、checkpoint、网格保存目录
+    parser.add_argument('--uv_trajectory_test', default='', help='completed UV PPO trajectory for read-only 200-view test')
+    parser.add_argument('--uv_trajectory_test_output', default='', help='new directory for trajectory test results')
+    parser.add_argument('--uv_trajectory_test_bootstrap', default='', help='override original bootstrap path; hash must match')
+    parser.add_argument('--uv_trajectory_test_export', action='store_true', help='export mesh after saving metrics')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--stage', type=int, default=0, help="training stage") #0 1
     parser.add_argument('--ckpt', type=str, default='latest') #加载最近一次checkpoint --scratch 从当前阶段重新开始
@@ -273,6 +277,29 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.uv_trajectory_test:
+        from nerf.refinement_uv_final_test import read_trajectory, prepare_options, run_final_test
+        if not opt.uv_trajectory_test_output or not opt.stage0_checkpoint or not opt.mesh or os.path.lexists(opt.uv_trajectory_test_output):
+            parser.error('Trajectory testing requires Stage 0, initial mesh, and a new output directory')
+        trajectory_path, dataset_path = os.path.abspath(opt.uv_trajectory_test), os.path.abspath(opt.path)
+        stage0_path, mesh_path = os.path.abspath(opt.stage0_checkpoint), os.path.abspath(opt.mesh)
+        output_path = os.path.abspath(opt.uv_trajectory_test_output)
+        checkpoint, bootstrap, evidence = read_trajectory(trajectory_path, stage0_path, mesh_path, dataset_path,
+                                                          opt.uv_trajectory_test_bootstrap or None)
+        opt = prepare_options(opt, checkpoint, stage0_path, mesh_path, dataset_path, output_path)
+        seed_everything(int(checkpoint['config']['seed']))
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        if device.type != 'cuda':
+            raise ValueError('UV PPO trajectory testing requires CUDA and nvdiffrast')
+        from nerf.provider import NeRFDataset
+        model = NeRFNetwork(opt)
+        trainer = Trainer('ngp', opt, model, device=device, workspace=output_path,
+                          criterion=torch.nn.SmoothL1Loss(reduction='none'), fp16=opt.fp16, use_checkpoint='scratch')
+        dataset = NeRFDataset(opt, device=device, type='test')
+        run_final_test(trainer, dataset, checkpoint, bootstrap, evidence, output_path, export=opt.uv_trajectory_test_export)
+        raise SystemExit(0)
+    if opt.uv_trajectory_test_output or opt.uv_trajectory_test_bootstrap or opt.uv_trajectory_test_export:
+        parser.error('Trajectory test options require --uv_trajectory_test')
     if opt.refine_total_face_budget < 0 or (opt.refine_total_face_budget and
             (opt.refine_update_method != 'ppo' or not opt.refine_multiround or not opt.refine_rl or
              opt.refine_ppo_episodes_per_update > 1 or opt.stage1_short_compare)):
