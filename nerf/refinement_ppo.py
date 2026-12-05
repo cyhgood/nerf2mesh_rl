@@ -101,6 +101,11 @@ def _steps(transition):
         if (not transition.get('allow_stop') or remaining <= 0 or int(stop['remaining']) != remaining or
                 int(stop['remaining_candidates']) != n - len(order) or not np.isfinite(stop['log_probability'])):
             raise ValueError('PPO invalid stop state')
+        if stop.get('state_version') is not None:
+            if (stop['state_version'] != 'categorical_stop_state_v1' or
+                    stop.get('round_budget') != budget or
+                    stop.get('candidate_faces') != ids[removal >= len(order)].tolist()):
+                raise ValueError('PPO saved stop candidate set or budget mismatch')
         steps.append({'face': None, 'index': None, 'time': len(order), 'budget': remaining / budget,
                       'old_logp': float(stop['log_probability']), 'status': 'stopped'})
     elif remaining > 0 and len(order) < n:

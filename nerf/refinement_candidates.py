@@ -183,7 +183,10 @@ class CategoricalFaceDecisions(SequentialFaceDecisions):
                 choice = int(torch.multinomial(log_prob.exp(), 1, generator=self.generator).item())
             if choice == len(indices):
                 self.stop_event = {'remaining': remaining, 'probability': float(log_prob[choice].exp()),
-                                   'log_probability': float(log_prob[choice]), 'remaining_candidates': len(indices)}
+                                   'log_probability': float(log_prob[choice]), 'remaining_candidates': len(indices),
+                                   'candidate_faces': self.candidates[indices].tolist(),
+                                   'round_budget': int(self.budget),
+                                   'state_version': 'categorical_stop_state_v1'}
                 return None
             index = int(indices[choice])
             self._pending = (index, remaining, float(log_prob[choice].exp()), float(log_prob[choice]))

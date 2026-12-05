@@ -241,6 +241,8 @@ class PPOTest(unittest.TestCase):
                                              generator=torch.Generator().manual_seed(0), allow_stop=True)
         _, _, _, event = subdivide_longest_edges(vertices, faces, np.ones(4, bool), True, np.arange(4), 3, decisions)
         self.assertTrue(event['stopped'])
+        self.assertEqual(decisions.stop_event['candidate_faces'], [0, 1, 2, 3])
+        self.assertEqual(decisions.stop_event['round_budget'], 3)
         transition = {'visible': np.arange(4), 'policy_graph': graph, 'event': event, 'actions': decisions.actions,
                       'decision_mask': decisions.decided, 'decision_log_probabilities': decisions.log_probabilities,
                       'decision_order': np.asarray(decisions.decision_order), 'remaining_budget': decisions.remaining,
@@ -250,6 +252,14 @@ class PPOTest(unittest.TestCase):
         self.assertEqual(stats['valid_actor_samples'], 0)
         self.assertEqual(stats['valid_critic_samples'], 4)
         self.assertIsNone(batch[0]['steps'][-1]['advantage'])
+        bad = dict(transition, stop_event=dict(decisions.stop_event, candidate_faces=[1, 0, 2, 3]))
+        with self.assertRaisesRegex(ValueError, 'candidate set or budget'):
+            prepare_ppo_batch(actor, Critic(), [bad], [np.ones(4)])
+        legacy_stop = {k: v for k, v in decisions.stop_event.items()
+                       if k not in ('state_version', 'candidate_faces', 'round_budget')}
+        legacy = dict(transition, stop_event=legacy_stop)
+        legacy_batch, _ = prepare_ppo_batch(actor, Critic(), [legacy], [np.ones(4)])
+        self.assertIsNone(legacy_batch[0]['steps'][-1]['advantage'])
 
 
 if __name__ == '__main__':
