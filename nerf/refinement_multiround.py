@@ -156,6 +156,22 @@ def _stop_termination_reason(event, budget):
     return 'budget_exhausted' if event['added_faces'] >= budget else 'candidates_exhausted'
 
 
+def _validate_total_face_history(initial, total, round_limit, rows):
+    faces, added = initial, 0
+    for row in rows:
+        effective = min(round_limit, total - added)
+        count = int(row['event']['added_faces'])
+        if (row.get('faces_before') != faces or row.get('faces_after') != faces + count or
+                row.get('effective_face_budget') != effective or count < 0 or count > effective):
+            raise ValueError('Resumed total face budget history is inconsistent')
+        faces += count
+        added += count
+        expected = {'initial_faces': initial, 'total_budget': total, 'added_faces': added, 'remaining': total - added}
+        if row.get('total_face_budget_state') != expected:
+            raise ValueError('Resumed total face budget history state is inconsistent')
+    return faces, added
+
+
 def categorical_policy_losses(policy, transitions, returns, baseline='none', scale='none', clip=0.0):
     """Replay without-replacement categorical decisions using their exact denominators."""
     losses, stats = [], []
@@ -550,6 +566,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     ppo_value_coef = getattr(opt, 'refine_ppo_value_coef', .5)
     ppo_entropy_coef = getattr(opt, 'refine_ppo_entropy_coef', .01)
     allow_stop = getattr(opt, 'refine_rank_stop', False)
+    total_face_budget = getattr(opt, 'refine_total_face_budget', 0)
+    if total_face_budget < 0 or (total_face_budget and (not ppo_enabled or episode is not None or short_comparison)):
+        raise ValueError('Total face budget requires single-trajectory PPO and must be nonnegative')
     stateful_stop = getattr(opt, 'refine_rank_stop_state', False)
     if stateful_stop and (not allow_stop or not ppo_enabled):
         raise ValueError('Candidate-summary stop requires --refine_rank_stop and PPO')
@@ -655,6 +674,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             'interpretation': 'shared no-refinement control; simultaneous splits make face attribution approximate'}
     if stateful_stop:
         config['stop_policy_version'] = 'candidate_summary_v1'
+    if total_face_budget:
+        config['total_face_budget'] = total_face_budget
     if ppo_enabled:
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
         critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
@@ -694,7 +715,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit',
                         'refine_paired_reward', 'refine_ppo_reward_source', 'refine_multiround_detail_weight',
-                        'refine_ppo_source_manifest', 'refine_record_dataset_provenance', 'refine_rank_stop_state'}
+                        'refine_ppo_source_manifest', 'refine_record_dataset_provenance', 'refine_rank_stop_state',
+                        'refine_total_face_budget'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if episode is not None:
         config['episode_id'] = episode['id']
@@ -1088,6 +1110,33 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             history = history + transitions
             transitions = []
 
+    budget_state = None
+    if total_face_budget:
+        bootstrap = torch.load(opt.ckpt, map_location='cpu')
+        topology = bootstrap.get('stage1_topology') or {}
+        if 'triangles' not in topology:
+            raise ValueError('Total face budget requires a bootstrap with recorded topology')
+        bootstrap_faces = len(topology['triangles'])
+        if opt.refine_multiround_resume:
+            budget_state = saved.get('total_face_budget_state')
+            if not isinstance(budget_state, dict):
+                raise ValueError('Resumed trajectory is missing total face budget state')
+            initial = budget_state.get('initial_faces')
+            added = budget_state.get('added_faces')
+            if (type(initial) is not int or type(added) is not int or initial != bootstrap_faces or initial < 1 or added < 0 or
+                    budget_state.get('total_budget') != total_face_budget or added > total_face_budget or
+                    budget_state.get('remaining') != total_face_budget - added or
+                    len(model.triangles) != initial + added or
+                    sum(int(row['event']['added_faces']) for row in history + transitions) != added):
+                raise ValueError('Resumed mesh and total face budget state are inconsistent')
+            if _validate_total_face_history(initial, total_face_budget, opt.refine_face_budget, history + transitions) != (len(model.triangles), added):
+                raise ValueError('Resumed mesh and total face budget history are inconsistent')
+        else:
+            if len(model.triangles) != bootstrap_faces:
+                raise ValueError('Starting mesh face count differs from the bootstrap')
+            budget_state = {'initial_faces': len(model.triangles), 'total_budget': total_face_budget,
+                            'added_faces': 0, 'remaining': total_face_budget}
+
     def snapshot(finished, audit_name=None, *, trajectory=True):
         from nerf.refinement_scaler import precision_info
         state = {'config': config, 'completed': finished, 'global_step': trainer.global_step,
@@ -1102,6 +1151,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                  'reward_transition': reward_transition,
                  'generator_state': generator.get_state(), 'history': history, 'transitions': transitions,
                  'precision': precision_info(trainer), 'policy_initialization': policy_initialization}
+        if budget_state is not None:
+            state['total_face_budget_state'] = dict(budget_state)
         if getattr(opt, 'stage1_uv_joint', False):
             from nerf.uv_refinement import capture_uv_state
             state['uv_state'] = capture_uv_state(model)
@@ -1162,6 +1213,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             round_train_steps = opt.refine_experiment_steps
         policy_start = time.perf_counter() if short_comparison else None
         count = len(model.triangles)
+        effective_budget = min(opt.refine_face_budget, budget_state['remaining']) if budget_state else opt.refine_face_budget
         use_texture = (policy_type == 'gnn' or candidate_mode == 'hybrid') and not fft_mode
         observe_gradient_reward = use_texture or weights[3] > 0
         selection = (_observe_silhouette(trainer, train_data, selection_views, training_dataset=True, texture=use_texture, fft_cutoff=fft_cutoff if fft_mode else None, fft_detail=fft_detail, detail_window=detail_window)
@@ -1214,7 +1266,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             graph, visible, features, feature_info = build_face_graph(
                 current_vertices, model.triangles.cpu().numpy(), sums, observations, view_counts,
                 len(selection_views), vertex_state['ema'], vertex_state['seen'],
-                opt.refine_face_budget, opt.refine_face_budget, candidate_fraction, min_area,
+                effective_budget, opt.refine_face_budget, candidate_fraction, min_area,
                 getattr(opt, 'refine_graph_self_loops', False), **candidate_kw)
             if policy_type == 'gnn':
                 from nerf.refinement_graph import add_texture_features
@@ -1243,27 +1295,36 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                              generator=generator, allow_stop=allow_stop)
                      if action_mode == 'categorical' else
                      SequentialFaceDecisions(policy, visible, features, opt.refine_face_budget, generator=generator, graph=graph_state))
-        if getattr(opt, 'stage1_uv_joint', False):
+        if effective_budget == 0:
+            model.refinement_event = {'requested_faces': [], 'request_status': {}, 'executed_edges': [],
+                                      'edge_events': [], 'passive_faces': [], 'added_faces': 0,
+                                      'considered_count': 0, 'considered_faces': [], 'stopped': False,
+                                      'cumulative_added_faces': [], 'termination_reason': 'total_budget_exhausted'}
+            model.parent_face_id = torch.arange(count, device=model.triangles.device, dtype=torch.long)
+        elif getattr(opt, 'stage1_uv_joint', False):
             from nerf.refinement_fft import CAPACITY_WINDOW
             from nerf.uv_refinement import refine_uv_transaction
             candidate_mask = np.zeros(count, dtype=bool)
             candidate_mask[visible] = True
             refine_uv_transaction(model, trainer.optimizer, candidate_mask, candidate_order=visible,
-                                  max_added_faces=opt.refine_face_budget, decision_fn=decisions,
+                                  max_added_faces=effective_budget, decision_fn=decisions,
                                   validate_area=bool(alternate) or detail_window == CAPACITY_WINDOW)
         else:
             model.refine_and_decimate(export_mesh=False, candidate_order=visible,
-                                      max_added_faces=opt.refine_face_budget, decision_fn=decisions)
+                                      max_added_faces=effective_budget, decision_fn=decisions)
         selection_seconds = selection_observation_seconds + time.perf_counter() - policy_start if short_comparison else None
         event = copy.deepcopy(model.refinement_event)
         if stateful_stop:
-            event['termination_reason'] = _stop_termination_reason(event, opt.refine_face_budget)
-            event['remaining_budget'] = opt.refine_face_budget - event['added_faces']
+            event['termination_reason'] = _stop_termination_reason(event, effective_budget)
+            event['remaining_budget'] = effective_budget - event['added_faces']
         considered_count = event['considered_count']
         actions = decisions.actions
         parents = model.parent_face_id.cpu().numpy().copy()
-        if len(model.triangles) - count != event['added_faces'] or event['added_faces'] > opt.refine_face_budget:
+        if len(model.triangles) - count != event['added_faces'] or event['added_faces'] > effective_budget:
             raise RuntimeError('Mesh change does not match recorded face budget')
+        if budget_state is not None:
+            budget_state['added_faces'] += event['added_faces']
+            budget_state['remaining'] = total_face_budget - budget_state['added_faces']
         vertex_state['ema'], vertex_state['seen'], vertex_mapping = remap_vertex_ema(
             vertex_state['ema'], vertex_state['seen'], event, len(model.vertices))
         costs = edge_costs(event, count)
@@ -1289,7 +1350,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             updated_graph, _, _, _ = build_face_graph(
                 (model.vertices + model.vertices_offsets.detach()).cpu().numpy(), model.triangles.cpu().numpy(),
                 updated_sums, updated_pixels, updated_views, len(selection_views), vertex_state['ema'],
-                vertex_state['seen'], opt.refine_face_budget - event['added_faces'], opt.refine_face_budget,
+                vertex_state['seen'], effective_budget - event['added_faces'], opt.refine_face_budget,
                 candidate_fraction, min_area, getattr(opt, 'refine_graph_self_loops', False), **updated_kw)
             if policy_type == 'gnn':
                 if fft_mode:
@@ -1376,6 +1437,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                             'decision_mask': decisions.decided, 'decision_log_probabilities': decisions.log_probabilities,
                             'decision_order': np.asarray(event['considered_faces'], dtype=np.int64), 'round_budget': opt.refine_face_budget,
                             'action_mode': action_mode, 'allow_stop': allow_stop, 'stop_event': getattr(decisions, 'stop_event', None),
+                            **({'effective_face_budget': effective_budget, 'total_face_budget_state': dict(budget_state)} if budget_state is not None else {}),
                             'sampling_mode': 'stochastic',
                             'remaining_budget': decisions.remaining, 'considered_count': considered_count,
                             'parent_face_id': parents, 'child_areas': child_areas, 'costs': costs,

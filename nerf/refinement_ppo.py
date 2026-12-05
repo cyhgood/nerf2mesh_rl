@@ -74,7 +74,10 @@ def _steps(transition):
         raise ValueError('PPO duplicate executed requester')
     removal = np.full(n, len(order) + 1, dtype=np.int64)
     steps = []
-    remaining = budget
+    remaining = int(transition.get('effective_face_budget', budget))
+    if remaining < 0 or remaining > budget:
+        raise ValueError('PPO effective face budget is invalid')
+    initial_remaining = remaining
     for t, (face, index) in enumerate(zip(order, chosen_indices)):
         if remaining <= 0 or budgets[index] != remaining or not np.isfinite(old_logps[index]):
             raise ValueError('PPO recorded remaining budget or log probability is invalid')
@@ -90,9 +93,9 @@ def _steps(transition):
                       'old_logp': float(old_logps[index]), 'status': status})
         removal[index] = t
         remaining -= cost
-    if sum(int(edge['added_faces']) for edge in event['edge_events']) != budget - remaining:
+    if sum(int(edge['added_faces']) for edge in event['edge_events']) != initial_remaining - remaining:
         raise ValueError('PPO edge events include an unrecorded request')
-    if int(event['added_faces']) != budget - remaining:
+    if int(event['added_faces']) != initial_remaining - remaining:
         raise ValueError('PPO total added faces do not match replayed budget')
     stop = transition.get('stop_event')
     if bool(event.get('stopped', False)) != (stop is not None):

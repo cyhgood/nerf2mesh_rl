@@ -145,6 +145,7 @@ if __name__ == '__main__':
     parser.add_argument('--refine_allow_view_overlap', action='store_true', help='allow selection and evaluation view indices to overlap')
     parser.add_argument('--refine_compare_random', action='store_true', help='compare high-error and random selection with matched face budgets')
     parser.add_argument('--refine_face_budget', type=int, default=0, help='maximum actual added faces for each comparison branch')
+    parser.add_argument('--refine_total_face_budget', type=int, default=0, help='optional total added-face cap for single-trajectory PPO; 0 disables')
     parser.add_argument('--refine_random_seeds', type=int, nargs='+', default=[0], help='random selection seeds for repeated comparisons')
     parser.add_argument('--refine_rl', action='store_true', help='run the Stage 1 policy-gradient refinement experiment')
     parser.add_argument('--refine_texture_observation', choices=['sobel', 'fft'], default='sobel')
@@ -272,6 +273,10 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    if opt.refine_total_face_budget < 0 or (opt.refine_total_face_budget and
+            (opt.refine_update_method != 'ppo' or not opt.refine_multiround or not opt.refine_rl or
+             opt.refine_ppo_episodes_per_update > 1 or opt.stage1_short_compare)):
+        parser.error('--refine_total_face_budget requires single-trajectory multi-round PPO and a nonnegative cap')
     repair_mode = bool(opt.uv_bootstrap_repair_input)
     repair_input_hash = None
     if repair_mode:

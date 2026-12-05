@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 from pathlib import Path
@@ -830,6 +831,63 @@ class UVPPOTest(unittest.TestCase):
     def test_stateful_stop_trajectory_checkpoint_resume(self):
         self._stateful_stop_test = True
         self.test_lbfgs_ppo_trajectory_checkpoint_resume_and_rewards()
+
+    def test_total_face_budget_exhaustion_and_resume(self):
+        from nerf.refinement_ppo_bootstrap import run_ppo_bootstrap
+        with tempfile.TemporaryDirectory() as root:
+            stage0, mesh = Path(root) / 'stage0', Path(root) / 'mesh'
+            stage0.write_text('stage0'); mesh.write_text('mesh')
+            def make(output, resume='', total=2, stop=0, rounds=3):
+                trainer = self.trainer(str(output), 'scratch', str(mesh), str(resume), rounds=rounds)
+                opt = trainer.opt
+                opt.stage, opt.refine_mode, opt.bound, opt.ind_dim, opt.gui = 1, 'local', 1, 0, False
+                opt.refine_multiround, opt.stage0_checkpoint = True, str(stage0)
+                opt.refine_ppo_bootstrap_steps, opt.refine_multiround_horizon = 2, 3
+                opt.refine_selection_views, opt.refine_evaluation_views = [0], [1]
+                opt.refine_ppo_baseline, opt.refine_total_face_budget = 'critic', total
+                opt.refine_stop_after_round = stop
+                trainer.uv_joint_initialization = {'version': 'test'}
+                return trainer
+            source = Path(root) / 'source'
+            run_ppo_bootstrap(make(source, stop=1), Dataset(), Dataset())
+            bootstrap = source / 'bootstrap_stage1.pt'
+            partial = Path(root) / 'partial'
+            run_ppo_bootstrap(make(partial, bootstrap, stop=1), Dataset(), Dataset())
+            saved = torch.load(partial / 'trajectory.pt', map_location='cpu')
+            self.assertEqual(saved['total_face_budget_state']['initial_faces'], 2)
+            self.assertEqual(saved['total_face_budget_state']['remaining'], 0)
+            run_ppo_bootstrap(make(partial, partial / 'trajectory.pt'), Dataset(), Dataset())
+            saved = torch.load(partial / 'trajectory.pt', map_location='cpu')
+            self.assertEqual(saved['total_face_budget_state']['added_faces'], 2)
+            self.assertEqual(saved['global_step'], 8)
+            self.assertEqual([t['effective_face_budget'] for t in saved['transitions']], [2, 0, 0])
+            self.assertEqual([t['event']['added_faces'] for t in saved['transitions']], [2, 0, 0])
+            self.assertTrue(all(not t['decision_mask'].any() for t in saved['transitions'][1:]))
+            damaged = copy.deepcopy(saved)
+            damaged['total_face_budget_state']['initial_faces'] += 1
+            damaged_path = Path(root) / 'damaged.pt'
+            torch.save(damaged, damaged_path)
+            with self.assertRaisesRegex(ValueError, 'budget state'):
+                run_ppo_bootstrap(make(Path(root) / 'damaged_run', damaged_path), Dataset(), Dataset())
+            next_segment = Path(root) / 'next_segment'
+            run_ppo_bootstrap(make(next_segment, partial / 'trajectory.pt'), Dataset(), Dataset())
+            resumed = torch.load(next_segment / 'trajectory.pt', map_location='cpu')
+            self.assertEqual(resumed['global_step'], 14)
+            self.assertEqual(resumed['total_face_budget_state'], saved['total_face_budget_state'])
+            self.assertTrue(resumed['ppo_history'][-1]['batch']['actor_update_skipped'])
+            constrained = Path(root) / 'constrained'
+            run_ppo_bootstrap(make(constrained, bootstrap, total=1), Dataset(), Dataset())
+            state = torch.load(constrained / 'trajectory.pt', map_location='cpu')
+            self.assertEqual(state['total_face_budget_state']['remaining'], 1)
+            self.assertEqual(state['total_face_budget_state']['added_faces'], 0)
+            self.assertTrue(state['ppo_history'][0]['batch']['actor_update_skipped'])
+            partial_budget = Path(root) / 'partial_budget'
+            run_ppo_bootstrap(make(partial_budget, bootstrap, total=3), Dataset(), Dataset())
+            state = torch.load(partial_budget / 'trajectory.pt', map_location='cpu')
+            rows = state['transitions']
+            self.assertEqual(rows[0]['event']['added_faces'], 2)
+            self.assertEqual(rows[1]['effective_face_budget'], 1)
+            self.assertLessEqual(state['total_face_budget_state']['added_faces'], 3)
 
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:
