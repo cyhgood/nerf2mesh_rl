@@ -98,7 +98,7 @@ def _select(trainer, dataset, views, method, policy, vertex_state, budget, rng):
 def _refine(trainer, order, decisions, budget, vertex_state, validate_area=False):
     model = trainer.model
     if not len(order):
-        return 0, 0, None
+        return 0, 0, None, []
     optimizer = trainer.optimizer
     old_vertex = model.vertices_offsets
     untouched = [(p, optimizer.state.get(p)) for group in optimizer.param_groups
@@ -118,7 +118,8 @@ def _refine(trainer, order, decisions, budget, vertex_state, validate_area=False
         raise RuntimeError('UV topology does not match the recorded face budget')
     vertex_state['ema'], vertex_state['seen'], _ = remap_vertex_ema(
         vertex_state['ema'], vertex_state['seen'], event, len(model.vertices))
-    return actual, event['considered_count'], result['optimizer_migration']
+    return actual, event['considered_count'], result['optimizer_migration'], [
+        int(face) for face in event['requested_faces'] if event['request_status'].get(int(face)) == 'executed']
 
 
 def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=None, alternation_test_data=None):
@@ -152,7 +153,18 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
 
     bootstrap_hash, mesh_hash, policy_hash = map(file_sha256, (opt.refine_fft_bootstrap, opt.mesh, opt.refine_multibranch_policy))
     source_hash = bootstrap_hash if atlas_trial is None else atlas_trial['actor_bootstrap_sha256']
-    policy = load_trajectory_policy(opt.refine_multibranch_policy, source_hash, mesh_hash)
+    episode_compare = getattr(opt, 'refine_uv_episode_compare', False)
+    if episode_compare:
+        from nerf.refinement_uv_episode_actor import load_episode_actor
+        policy, episode_evidence = load_episode_actor(trainer, opt.refine_multibranch_policy,
+                                                      opt.refine_ppo_source_manifest, opt.refine_fft_bootstrap)
+        source = episode_evidence['source']
+        if (source['mesh_sha256'] != mesh_hash or source['stage0_sha256'] != checkpoint['stage0_sha256'] or
+                source['dataset'] != os.path.realpath(opt.path) or
+                source['selection_views'] != list(selection) or source['evaluation_views'] != list(evaluation)):
+            raise ValueError('Evaluation settings do not match verified selected source')
+    else:
+        policy = load_trajectory_policy(opt.refine_multibranch_policy, source_hash, mesh_hash)
     if atlas_trial is not None:
         if (checkpoint.get('atlas_comparison') != atlas_trial or atlas_trial['policy_checkpoint_sha256'] != policy_hash or
                 atlas_trial['initial_mesh_sha256'] != mesh_hash or atlas_trial['atlas_size'] != opt.stage1_uv_atlas_size):
@@ -185,10 +197,12 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         'vertex_ema': 'checkpoint vertex EMA' if 'vertex_gradient_state' in checkpoint else 'zeros with unseen mask',
         'branches': {},
     }
+    if episode_compare:
+        report['episode_actor'] = episode_evidence
     expected = {key: _state_hash(checkpoint[key]) for key in _LIVE_STATE_KEYS}
     rgb_values = []
     extra_meters = {}
-    if atlas_trial is not None and getattr(opt, 'refine_uv_perceptual_metrics', False):
+    if (atlas_trial is not None or episode_compare) and getattr(opt, 'refine_uv_perceptual_metrics', False):
         from nerf.utils import LPIPSMeter, SSIMMeter
         extra_meters = {'ssim': SSIMMeter(device=trainer.device), 'lpips_vgg': LPIPSMeter(device=trainer.device)}
 
@@ -204,7 +218,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
     def evaluate(shapes=None, masks=None):
         rgb_values.clear()
         observations = _observe_silhouette(trainer, val_data, evaluation, texture=True, texture_target_mask=True,
-                                            rgb_consumer=collect_rgb if atlas_trial is not None else None)
+                                            rgb_consumer=collect_rgb if atlas_trial is not None or episode_compare else None)
         if shapes is None:
             shapes, masks = [x[4] for x in observations], [x[9].copy() for x in observations]
         metrics = full_frame_metrics(observations, evaluation, shapes, masks)
@@ -263,7 +277,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         report.update(bootstrap_sha256=bootstrap_hash, uv_initial_repair=dict(repair, checkpoint=repaired_path))
         expected = {key: _state_hash(checkpoint[key]) for key in _LIVE_STATE_KEYS}
 
-    if atlas_trial is not None:
+    if atlas_trial is not None or episode_compare:
         report['metrics']['psnr'] = 'mean per-view full-frame -10 log10(RGB MSE), unit range; null if any view has zero MSE'
         if extra_meters:
             report['metrics'].update(ssim='mean per-view torchmetrics SSIM with repository defaults',
@@ -295,6 +309,9 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
         groups = (('fft_ppo', 'fft_ppo', False), ('fft_ppo_uv', 'fft_ppo', True),
                   ('fft_ppo_lbfgs_uv', 'fft_ppo', True))
         report['uv_alternation']['lbfgs_feasibility'] = 'candidate endpoints only; no continuous collision guarantee'
+    if episode_compare:
+        groups = (('uv_off', 'fft_ppo', False), ('uv_on', 'fft_ppo', True))
+        report['uv_alternation']['lbfgs_feasibility'] = 'candidate endpoints only; no continuous collision guarantee'
     for group, method, enable_uv in groups:
         branch_started = time.perf_counter()
         restore_uv_bootstrap(trainer, checkpoint, opt.stage1_uv_atlas_size)
@@ -319,11 +336,13 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             report['initial_metrics'], shapes, masks = evaluate()
         branch = {'initial_state_sha256': initial, 'initial_topology_sha256': initial_topology, 'rounds': []}
         for index, (indices, seed) in enumerate(zip(samples, step_seeds), start=1):
-            actual, considered, migration, detail = 0, 0, None, None
+            actual, considered, migration, detail, selected, actor_choices = 0, 0, None, None, [], []
             if method != 'no_refine':
                 order, decisions, detail = _select(trainer, train_data, selection, method, policy, vertex_state, budget, rng)
-                actual, considered, migration = _refine(trainer, order, decisions, budget, vertex_state,
+                actual, considered, migration, selected = _refine(trainer, order, decisions, budget, vertex_state,
                                                           validate_area=alt_compare or atlas_trial is not None or policy.detail_window == CAPACITY_WINDOW)
+                if decisions is not None:
+                    actor_choices = list(decisions.decision_order)
             before_offsets = model.vertices_offsets.detach().clone()
             current_atlas = {name: value.detach().clone() for name, value in model.uv_appearance.named_parameters()}
             scheduler_epoch = scheduler.last_epoch
@@ -337,7 +356,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
                                               objective='rgb_distortion' if group in ('fft_ppo_rgb_uv', 'fft_ppo_rgb_constrained_uv', 'fft_ppo_rgb_fallback_uv') else 'distortion',
                                               rgb_tolerance=opt.refine_uv_rgb_tolerance if group in ('fft_ppo_rgb_constrained_uv', 'fft_ppo_rgb_fallback_uv') else None,
                                               fallback_ratio=opt.refine_uv_fallback_distortion_max_ratio if group == 'fft_ppo_rgb_fallback_uv' else None,
-                                              solver='lbfgs' if group == 'fft_ppo_lbfgs_uv' else 'adam')
+                                              solver='lbfgs' if group in ('fft_ppo_lbfgs_uv', 'uv_on') else 'adam')
                 uv_record = phases['uv']
             else:
                 _train_branch(trainer, train_data, indices, seed, vertex_state, policy.candidate_settings['ema_beta'],
@@ -357,6 +376,7 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
             branch['rounds'].append({
                 'round': index, 'global_step': trainer.global_step, 'faces': len(model.triangles),
                 'vertices': len(model.vertices), 'actual_added_faces': actual, 'considered_faces': considered,
+                'selected_faces': selected, 'actor_selected_faces': actor_choices,
                 'unused_face_budget': budget - actual if method != 'no_refine' else None,
                 'detail_observation': detail, 'optimizer_migration': migration, 'scheduler_epoch': scheduler.last_epoch,
                 'learning_rates': [group['lr'] for group in optimizer.param_groups],
@@ -400,6 +420,9 @@ def run_uv_comparison(trainer, train_data, val_data, checkpoint, *, atlas_trial=
     report['policy_unchanged'] = _state_hash(policy.state_dict()) == actor_hash
     if not report['policy_unchanged']:
         raise RuntimeError('Fixed FFT actor changed during evaluation')
+    if episode_compare and (file_sha256(opt.refine_fft_bootstrap) != bootstrap_hash or
+                            file_sha256(opt.refine_multibranch_policy) != policy_hash):
+        raise RuntimeError('Bootstrap or episode checkpoint changed during evaluation')
     report['elapsed_seconds'] = time.perf_counter() - started_run
     if rgb_compare:
         baseline = report['branches']['fft_ppo']
@@ -440,6 +463,9 @@ def _save_fixed_test(trainer, dataset, group):
         mse = (prediction - target).square().mean().item()
         result['psnr'] = -10 * float(np.log10(mse)) if mse else None
         for name, rgb in (('target', target), ('render', prediction), ('absolute_error', (prediction - target).abs())):
+            full_path = os.path.join(output, name + '_full.png')
+            Image.fromarray((rgb.clamp(0, 1) * 255).round().byte().cpu().numpy()).save(full_path)
+            result['images'][name + '_full'] = os.path.relpath(full_path, opt.refine_experiment_output)
             crop = rgb[y:y+h, x:x+w].clamp(0, 1)
             path = os.path.join(output, name + '.png')
             Image.fromarray((crop * 255).round().byte().cpu().numpy()).save(path)

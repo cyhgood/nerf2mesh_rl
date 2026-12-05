@@ -26,6 +26,42 @@ def prepare_options(opt):
         raise ValueError('FFT evaluation requires existing bootstrap and trajectory files')
     checkpoint = torch.load(opt.refine_fft_bootstrap, map_location='cpu')
     trajectory = torch.load(opt.refine_multibranch_policy, map_location='cpu')
+    if getattr(opt, 'refine_uv_episode_compare', False):
+        from nerf.refinement_uv_episodes import EPISODE_VERSION
+        from nerf.uv_refinement import validate_uv_checkpoint
+        from pathlib import Path
+        config = trajectory.get('config', {})
+        registry = config.get('source_registry') or {}
+        matches = [s for s in registry.get('sources', []) if Path(s['bootstrap']).resolve() == Path(opt.refine_fft_bootstrap).resolve()]
+        if trajectory.get('version') != EPISODE_VERSION or len(matches) != 1:
+            raise ValueError('Episode checkpoint does not identify the selected bootstrap')
+        source = matches[0]
+        for field, digest in (('bootstrap', 'bootstrap_sha256'), ('mesh', 'mesh_sha256'), ('stage0_checkpoint', 'stage0_sha256')):
+            if file_sha256(source[field]) != source[digest]:
+                raise ValueError('Episode source hash mismatch: ' + field)
+        if os.path.realpath(opt.path) != source['dataset']:
+            raise ValueError('Evaluation dataset does not match selected source')
+        settings = config.get('options', {})
+        for key in COPIED_OPTIONS:
+            if key in settings:
+                setattr(opt, key, copy.deepcopy(settings[key]))
+        for key, value in source['dataset_provenance']['settings'].items():
+            setattr(opt, key, copy.deepcopy(value))
+        opt.refine_ppo_bootstrap_steps = settings['refine_ppo_bootstrap_steps']
+        opt.stage1_uv_atlas_size = settings['stage1_uv_atlas_size']
+        validate_uv_checkpoint(checkpoint, opt.stage1_uv_atlas_size)
+        opt.stage1_uv_joint = True
+        opt.mesh, opt.stage0_checkpoint = source['mesh'], source['stage0_checkpoint']
+        opt.seed = int(settings['seed'])
+        opt.ckpt, opt.stage, opt.train_split, opt.refine_mode = 'scratch', 1, 'train', 'local'
+        opt.refine, opt.refine_multibranch_eval = True, True
+        opt.refine_multibranch_policy_mode = 'rank'
+        opt.refine_gradient_ema_warmup_steps = 0
+        if opt.refine_selection_views is None:
+            opt.refine_selection_views = list(source['selection_views'])
+        if opt.refine_evaluation_views is None:
+            opt.refine_evaluation_views = list(source['evaluation_views'])
+        return checkpoint
     config = trajectory.get('config', {})
     uv_mode = getattr(opt, 'refine_uv_short_eval', False)
     versions = (config.get('policy_architecture'), config.get('texture_feature_version'))

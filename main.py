@@ -232,6 +232,8 @@ if __name__ == '__main__':
     parser.add_argument('--refine_uv_solver', choices=('adam', 'lbfgs'), default='adam')
     parser.add_argument('--refine_uv_lbfgs_compare', action='store_true',
                         help='compare fixed RL controls with Adam and L-BFGS UV updates')
+    parser.add_argument('--refine_uv_episode_compare', action='store_true',
+                        help='compare UV off/on using the final actor from a verified multi-episode campaign')
     parser.add_argument('--refine_uv_rgb_compare', action='store_true',
                         help='compare UV-off, distortion and RGB-distortion controls on a repaired bootstrap')
     parser.add_argument('--refine_uv_alternation_compare', action='store_true',
@@ -300,6 +302,13 @@ if __name__ == '__main__':
         del input_checkpoint
     elif opt.uv_bootstrap_repair_output or opt.uv_bootstrap_repair_views:
         parser.error('Repair output and views require --uv_bootstrap_repair_input')
+    if opt.refine_uv_episode_compare:
+        if not opt.refine_ppo_source_manifest or opt.refine_uv_atlas_compare or opt.refine_uv_rgb_compare or opt.refine_uv_lbfgs_compare or opt.refine_uv_repair_initial:
+            parser.error('Episode comparison requires a source manifest and excludes other UV comparisons and repair')
+        opt.refine_uv_alternation_compare = True
+        opt.refine_uv_perceptual_metrics = True
+        if not opt.refine_face_budget:
+            opt.refine_face_budget = 64
     if opt.refine_uv_lbfgs_compare:
         if opt.refine_uv_rgb_compare:
             parser.error('Choose one UV comparison mode')
@@ -339,7 +348,7 @@ if __name__ == '__main__':
         if min(opt.refine_uv_atlas_compare) < 2 or len(set(opt.refine_uv_atlas_compare)) != 2:
             parser.error('Provide two distinct UV atlas sizes of at least 2')
         opt.refine_uv_short_eval = True
-    elif opt.refine_uv_perceptual_metrics:
+    elif opt.refine_uv_perceptual_metrics and not opt.refine_uv_episode_compare:
         parser.error('--refine_uv_perceptual_metrics requires --refine_uv_atlas_compare')
     if opt.refine_fft_no_refine_reference and not opt.refine_fft_short_eval:
         parser.error('--refine_fft_no_refine_reference requires --refine_fft_short_eval')
@@ -413,7 +422,7 @@ if __name__ == '__main__':
         parser.error('PPO episode and update counts must be positive')
     if opt.refine_ppo_episode_updates > 1 and opt.refine_ppo_episodes_per_update == 1:
         parser.error('Multiple episode updates require --refine_ppo_episodes_per_update greater than one')
-    if opt.refine_ppo_source_manifest and opt.refine_ppo_episodes_per_update < 2:
+    if opt.refine_ppo_source_manifest and opt.refine_ppo_episodes_per_update < 2 and not opt.refine_uv_episode_compare:
         parser.error('--refine_ppo_source_manifest requires multi-episode PPO')
     if opt.refine_record_dataset_provenance and (not opt.stage1_uv_joint or opt.refine_multiround_resume or opt.refine_uv_short_eval):
         parser.error('--refine_record_dataset_provenance requires a new joint-UV bootstrap run')

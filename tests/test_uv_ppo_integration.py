@@ -426,6 +426,28 @@ class UVPPOTest(unittest.TestCase):
             alternation = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
             branches = alternation['branches']
             self.assertEqual(set(branches), {'fft_ppo', 'fft_ppo_uv', 'no_refine', 'no_refine_uv'})
+            from nerf.refinement_multibranch import load_trajectory_policy
+            actor = load_trajectory_policy(policy_path, config['checkpoint_sha256'], config['mesh_sha256'])
+            evidence = {'source': {'mesh_sha256': config['mesh_sha256'], 'stage0_sha256': checkpoint['stage0_sha256'],
+                                   'dataset': os.path.realpath(root), 'selection_views': list(opt.refine_selection_views),
+                                   'evaluation_views': list(opt.refine_evaluation_views)}}
+            opt.refine_uv_episode_compare = True
+            opt.refine_ppo_source_manifest = 'manifest'
+            opt.refine_uv_perceptual_metrics = True
+            opt.refine_experiment_output = os.path.join(root, 'episode-comparison')
+            with mock.patch('nerf.refinement_uv_episode_actor.load_episode_actor', return_value=(actor, evidence)), \
+                    mock.patch.dict(sys.modules, {'nerf.utils': meters}):
+                episode_report = run_uv_comparison(obj, dataset, dataset, checkpoint, alternation_test_data=dataset)
+            self.assertEqual(set(episode_report['branches']), {'uv_off', 'uv_on'})
+            off, on = (episode_report['branches'][name] for name in ('uv_off', 'uv_on'))
+            self.assertEqual(off['initial_state_sha256'], on['initial_state_sha256'])
+            self.assertEqual(on['final']['uv_stage']['solver'], 'lbfgs')
+            self.assertIn('ssim', on['final']['metrics']['overall'])
+            self.assertIn('render_full', on['test']['images'])
+            self.assertIn('selected_faces', on['rounds'][0])
+            opt.refine_uv_episode_compare = False
+            opt.refine_uv_perceptual_metrics = False
+            opt.refine_experiment_output = os.path.join(root, 'alternation')
             self.assertTrue(all(branch['initial_state_sha256'] == branches['fft_ppo']['initial_state_sha256']
                                 for branch in branches.values()))
             for name, branch in branches.items():
