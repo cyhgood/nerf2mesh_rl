@@ -30,6 +30,9 @@ from torch_ema import ExponentialMovingAverage
 
 from packaging import version as pver
 import lpips
+from nerf.silhouette_loss import stage1_silhouette_loss, stage1_foreground_alpha
+from nerf.refinement_texture import stage1_image_gradient_loss, stage1_texture_weighted_gradient_loss
+from nerf.stage1_depth import Stage1DepthSource, stage1_depth_loss
 
 def custom_meshgrid(*args):
     # ref: https://pytorch.org/docs/stable/generated/torch.meshgrid.html?highlight=meshgrid#torch.meshgrid
@@ -554,6 +557,9 @@ class Trainer(object):
         # variable init
         self.epoch = 0
         self.global_step = 0
+        self.training_seconds = 0.0
+        self.short_refinement_events = []
+        self.short_refinement_seconds = 0.0
         self.local_step = 0
         self.stats = {
             "loss": [],
@@ -587,9 +593,14 @@ class Trainer(object):
         if self.workspace is not None:
 
             # stage1 model will always first load stage0 best model
-            if self.opt.stage == 1:
+            if self.opt.stage == 1 and not getattr(self.opt, 'stage1_recovery_checkpoint', ''):
                 self.log("[INFO] Loading stage 0 model to init stage 1 ...")
-                self.load_checkpoint(f"{self.ckpt_path}/{self.name.replace('stage1', 'stage0')}.pth", model_only=True)
+                if getattr(self.opt, 'stage0_checkpoint', ''):
+                    from nerf.stage0_initialization import load_stage0_network
+                    self.stage0_initialization = load_stage0_network(self.model, self.opt.stage0_checkpoint, self.device)
+                    self.log('[INFO] Verified Stage 0 initialization: {}'.format(self.stage0_initialization))
+                else:
+                    self.load_checkpoint(f"{self.ckpt_path}/{self.name.replace('stage1', 'stage0')}.pth", model_only=True)
 
             if self.use_checkpoint == "scratch":
                 self.log("[INFO] Training from scratch ...")
@@ -610,6 +621,67 @@ class Trainer(object):
                 self.log(f"[INFO] Loading {self.use_checkpoint} ...")
                 self.load_checkpoint(self.use_checkpoint)
 
+        self.stage1_run_identity = None
+        if getattr(self.opt, 'stage1_full_report', False):
+            from nerf.stage0_initialization import sha256_file
+            non_training_options = ('ckpt', 'stage1_resume_checkpoint', 'refine_update_method', 'refine_ppo_clip',
+                                    'refine_ppo_epochs', 'refine_ppo_value_coef', 'refine_ppo_entropy_coef',
+                                    'refine_ppo_init_actor', 'refine_ppo_init_critic', 'refine_ppo_bootstrap_steps')
+            self.stage1_run_identity = {'stage0_sha256': sha256_file(self.opt.stage0_checkpoint),
+                                        'mesh_sha256': sha256_file(self.opt.mesh),
+                                        'options': {key: value for key, value in vars(self.opt).items()
+                                                    if key not in non_training_options}}
+            saved_identity = getattr(self, '_pending_stage1_run_identity', None)
+            if saved_identity is not None:
+                saved_identity = dict(saved_identity)
+                saved_identity['options'] = dict(saved_identity['options'])
+                for key in non_training_options:
+                    saved_identity['options'].pop(key, None)
+                saved_identity['options'].setdefault('stage1_policy_allow_early_mesh', False)
+                saved_identity['options'].setdefault('stage1_recovery_checkpoint', '')
+                saved_identity['options'].setdefault('stage1_recovery_output', '')
+                saved_identity['options'].setdefault('stage1_short_compare', False)
+            if self.global_step and saved_identity != self.stage1_run_identity:
+                raise ValueError('Stage 1 resume checkpoint does not match the initial files or run configuration')
+        self.fixed_stage1_policy = None
+        if getattr(self.opt, 'stage1_fixed_policy', ''):
+            if (self.opt.stage != 1 or not self.opt.refine or self.opt.refine_mode != 'local' or
+                    self.opt.bound > 1 or self.world_size != 1 or getattr(self.opt, 'train_split', 'train') != 'train' or
+                    not getattr(self.opt, 'stage0_checkpoint', '') or not self.opt.mesh):
+                raise ValueError('Fixed policy requires Stage 1 local refinement, bound <= 1, single GPU and train split')
+            views = self.opt.stage1_policy_views
+            if (not views or len(views) != len(set(views)) or self.opt.stage1_policy_round_budget <= 0 or
+                    self.opt.stage1_policy_total_budget <= 0 or self.opt.stage1_policy_start_step < 0):
+                raise ValueError('Fixed policy requires unique training views and positive per-round and total budgets')
+            from nerf.stage1_fixed_policy import FixedStage1Policy
+            from nerf.stage0_initialization import sha256_file
+            policy_context = {'stage0_sha256': sha256_file(self.opt.stage0_checkpoint),
+                              'initial_mesh_sha256': sha256_file(self.opt.mesh),
+                              'start_step': self.opt.stage1_policy_start_step, 'iters': self.opt.iters,
+                              'seed': self.opt.seed, 'dataset': os.path.abspath(self.opt.path),
+                              'ssaa': self.opt.ssaa, 'downscale': self.opt.downscale}
+            rng = (random.getstate(), np.random.get_state(), torch.get_rng_state(),
+                   torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+            try:
+                self.fixed_stage1_policy = FixedStage1Policy(self.model, self.opt.stage1_fixed_policy, views,
+                    self.opt.stage1_policy_round_budget, self.opt.stage1_policy_total_budget,
+                    getattr(self, '_pending_fixed_policy_state', None), policy_context,
+                    allow_early_mesh=getattr(self.opt, 'stage1_policy_allow_early_mesh', False))
+            finally:
+                random.setstate(rng[0]); np.random.set_state(rng[1]); torch.set_rng_state(rng[2])
+                if rng[3] is not None:
+                    torch.cuda.set_rng_state_all(rng[3])
+            self.log('[INFO] Fixed policy: early_mesh_experiment={}, policy_training_step={}, '
+                     'policy_training_faces={}, current_step={}, current_faces={}. '
+                     'Actual application step and face count are recorded at each refinement.'.format(
+                         self.fixed_stage1_policy.allow_early_mesh, self.fixed_stage1_policy.minimum_step,
+                         self.fixed_stage1_policy.minimum_faces, self.global_step, len(self.model.triangles)))
+        if getattr(self, '_pending_training_rng', None) is not None:
+            rng = self._pending_training_rng
+            random.setstate(rng['python']); np.random.set_state(rng['numpy']); torch.set_rng_state(rng['torch'].cpu())
+            if rng['cuda'] is not None:
+                torch.cuda.set_rng_state_all([state.cpu() for state in rng['cuda']])
+
     def __del__(self):
         if self.log_ptr: 
             self.log_ptr.close()
@@ -628,6 +700,16 @@ class Trainer(object):
 
     def train_step(self, data):
 
+        self.loss_sil = None
+        self.loss_stage1_depth = None
+        self.stage1_depth_valid_count = None
+        self.loss_image_grad = None
+        self.weighted_loss_image_grad = None
+        self.image_grad_valid_pixels = None
+        self.loss_texture_weighted_grad = None
+        self.scaled_loss_texture_weighted_grad = None
+        self.texture_gradient_weight_stats = None
+        self._gradient_diagnostic_losses = None
         rays_o = data['rays_o'] # [N, 3]
         rays_d = data['rays_d'] # [N, 3]
         index = data['index'] # [1/N]
@@ -696,7 +778,21 @@ class Trainer(object):
         else:
             mvp = data['mvp'].squeeze(0) # [4, 4]
             H, W = data['H'], data['W']
-            outputs = self.model.render_stage1(rays_o, rays_d, mvp, H, W, bg_color=bg_color, shading=shading, **vars(self.opt))
+            depth_options = {}
+            if getattr(self.opt, 'lambda_stage1_depth', 0) > 0:
+                if getattr(self.opt, 'data_format', 'nerf') != 'nerf' or getattr(self.opt, 'train_split', 'train') != 'train':
+                    raise ValueError('Stage 1 depth manifest currently supports only nerf train split')
+                if not getattr(self.opt, 'stage1_depth_manifest', ''):
+                    raise ValueError('Set --stage1_depth_manifest when enabling Stage 1 depth')
+                if not hasattr(self, 'stage1_depth_source'):
+                    self.stage1_depth_source = Stage1DepthSource(self.opt.stage1_depth_manifest)
+                    self.log('[INFO] Stage 1 depth source: {}'.format(self.stage1_depth_source.describe()))
+                if 'camera_pose' not in data:
+                    raise ValueError('Stage 1 depth needs the training camera pose')
+                target_depth, target_valid = self.stage1_depth_source.load(index[0], (H, W), self.device)
+                depth_options = {'depth_definition': self.stage1_depth_source.metadata['definition'],
+                                 'camera_pose': data['camera_pose']}
+            outputs = self.model.render_stage1(rays_o, rays_d, mvp, H, W, bg_color=bg_color, shading=shading, **depth_options, **vars(self.opt))
 
             pred_rgb = outputs['image']
             loss = self.criterion(pred_rgb, gt_rgb).mean(-1) # [H, W]
@@ -705,6 +801,7 @@ class Trainer(object):
                 self.model.update_triangles_errors(loss.detach())
 
         loss = loss.mean()
+        rgb_training_loss = loss
 
         # extra loss...
         if self.opt.stage == 0:
@@ -722,6 +819,60 @@ class Trainer(object):
                     loss = loss + self.opt.lambda_specular * (specs ** 2).sum(-1).mean()
  
         if self.opt.stage == 1:
+            lambda_image_grad = getattr(self.opt, 'lambda_image_grad', 0.0)
+            lambda_texture_grad = getattr(self.opt, 'lambda_texture_weighted_grad', 0.0)
+            gradient_diagnostic = getattr(self, '_gradient_diagnostic_requested', False)
+            if lambda_image_grad > 0 or lambda_texture_grad > 0 or gradient_diagnostic:
+                try:
+                    foreground = stage1_foreground_alpha(images, data, (H, W), pred_rgb.device)
+                except ValueError:
+                    if lambda_image_grad > 0 or lambda_texture_grad > 0:
+                        raise
+                    foreground = None
+                    self._gradient_diagnostic_losses = (rgb_training_loss, None, None, 'missing_or_invalid_foreground_mask')
+            if (lambda_image_grad > 0 or lambda_texture_grad > 0 or gradient_diagnostic) and foreground is not None:
+                # Undo the random-background composite using the attached AA alpha.
+                # The result is exactly the same rendering on a fixed white background.
+                alpha = outputs['alpha'].reshape(-1, 1)
+                prediction_white = pred_rgb.reshape(-1, 3) + (1 - alpha) * (1 - bg_color)
+                if C == 4:
+                    target_white = images[..., :3] * images[..., 3:] + (1 - images[..., 3:])
+                else:
+                    target_white = images[..., :3]
+                if lambda_texture_grad > 0:
+                    loss_image_grad, texture_loss, valid_pixels, weight_stats = stage1_texture_weighted_gradient_loss(
+                        prediction_white.reshape(H, W, 3), target_white.reshape(H, W, 3), foreground,
+                        getattr(self.opt, 'texture_gradient_gain', 1.), getattr(self.opt, 'texture_gradient_weight_cap', 4.))
+                    self.loss_texture_weighted_grad = texture_loss.detach()
+                    self.scaled_loss_texture_weighted_grad = (lambda_texture_grad * texture_loss).detach()
+                    self.texture_gradient_weight_stats = weight_stats
+                    loss = loss + lambda_texture_grad * texture_loss
+                    if gradient_diagnostic:
+                        diagnostic_gradient_loss, diagnostic_pixels = stage1_image_gradient_loss(
+                            prediction_white.reshape(H, W, 3), target_white.reshape(H, W, 3), foreground)
+                else:
+                    loss_image_grad, valid_pixels = stage1_image_gradient_loss(
+                        prediction_white.reshape(H, W, 3), target_white.reshape(H, W, 3), foreground)
+                if gradient_diagnostic:
+                    if lambda_texture_grad <= 0:
+                        diagnostic_gradient_loss, diagnostic_pixels = loss_image_grad, valid_pixels
+                    self._gradient_diagnostic_losses = (rgb_training_loss, diagnostic_gradient_loss, diagnostic_pixels, None)
+                if lambda_image_grad > 0 or lambda_texture_grad > 0:
+                    self.loss_image_grad = loss_image_grad.detach()
+                    self.weighted_loss_image_grad = (lambda_image_grad * loss_image_grad).detach()
+                    self.image_grad_valid_pixels = valid_pixels
+                if lambda_image_grad > 0 or lambda_texture_grad > 0:
+                    loss = loss + lambda_image_grad * loss_image_grad
+            if getattr(self.opt, 'lambda_stage1_depth', 0) > 0:
+                loss_depth, valid_count = stage1_depth_loss(outputs['surface_depth'], outputs['surface_depth_hit'], target_depth, target_valid)
+                self.loss_stage1_depth = loss_depth.detach()
+                self.stage1_depth_valid_count = valid_count
+                loss = loss + self.opt.lambda_stage1_depth * loss_depth
+            lambda_sil = getattr(self.opt, 'lambda_sil', 0.0)
+            if lambda_sil > 0:
+                loss_sil = stage1_silhouette_loss(outputs['alpha'], images, data)
+                self.loss_sil = loss_sil.detach()
+                loss = loss + lambda_sil * loss_sil
             # perceptual loss
             if self.opt.lambda_lpips > 0:
                 loss = loss + self.opt.lambda_lpips * self.criterion_lpips(pred_rgb.view(1, H, W, 3).permute(0,3,1,2).contiguous(), gt_rgb.view(1, H, W, 3).permute(0,3,1,2).contiguous())
@@ -892,24 +1043,32 @@ class Trainer(object):
             self.writer = tensorboardX.SummaryWriter(os.path.join(self.workspace, "run", self.name))
 
         # mark untrained region (i.e., not covered by any camera from the training dataset)
-        if self.opt.mark_untrained:
+        resumed_stage1 = (self.global_step > 0 and self.opt.stage == 1 and
+                          (getattr(self.opt, 'stage1_resume_checkpoint', '') or getattr(self.opt, 'stage1_full_report', False)))
+        if self.opt.mark_untrained and not resumed_stage1:
             self.model.mark_untrained_grid(train_loader._data)
 
         start_t = time.time()
+        previous_training_seconds = self.training_seconds
+        if getattr(self.opt, 'stage1_short_compare', False):
+            self._short_training_start = start_t
+            self._short_training_previous = previous_training_seconds
         
         for epoch in range(self.epoch + 1, max_epochs + 1):
             self.epoch = epoch
 
             self.train_one_epoch(train_loader)
+            self.training_seconds = previous_training_seconds + time.time() - start_t
 
             if (self.epoch % self.save_interval == 0 or self.epoch == max_epochs) and self.workspace is not None and self.local_rank == 0:
                 self.save_checkpoint(full=True, best=False)
 
-            if self.epoch % self.eval_interval == 0:
+            if self.epoch % self.eval_interval == 0 and not getattr(self.opt, 'stage1_short_compare', False):
                 self.evaluate_one_epoch(valid_loader)
                 self.save_checkpoint(full=False, best=True)
 
         end_t = time.time()
+        self.training_seconds = previous_training_seconds + end_t - start_t
 
         self.log(f"[INFO] training takes {(end_t - start_t)/ 60:.6f} minutes.")
 
@@ -1121,7 +1280,16 @@ class Trainer(object):
 
         self.local_step = 0
 
-        for data in loader:
+        if getattr(self.opt, 'stage1_short_compare', False):
+            from nerf.stage1_short_comparison import training_indices, SHORT_STEPS
+            indices = training_indices(self.opt.seed, len(loader._data.poses), self.global_step,
+                                       min(self.global_step + len(loader), SHORT_STEPS))
+            epoch_data = indices
+        else:
+            epoch_data = loader
+        for data in epoch_data:
+            if getattr(self.opt, 'stage1_full_report', False) and self.global_step >= self.opt.iters:
+                break
             
             # update grid every 16 steps
             if self.model.cuda_ray and self.global_step % self.opt.update_extra_interval == 0:
@@ -1131,6 +1299,11 @@ class Trainer(object):
                     
             self.local_step += 1
             self.global_step += 1
+
+            if getattr(self.opt, 'stage1_short_compare', False):
+                from nerf.stage1_short_comparison import seed_training_step
+                seed_training_step(self.opt.seed, self.global_step)
+                data = loader._data.collate([data])
 
             self.optimizer.zero_grad()
 
@@ -1145,8 +1318,23 @@ class Trainer(object):
 
             self.post_train_step() # for TV loss...
 
+            ema_norms = None
+            finite_step = True
+            old_scale = self.scaler.get_scale()
+            if self.fixed_stage1_policy is not None:
+                self.scaler.unscale_(self.optimizer)
+                gradient = self.model.vertices_offsets.grad
+                if gradient is not None:
+                    ema_norms = gradient.detach().norm(dim=-1).cpu().numpy().copy()
+                if not self.scaler.is_enabled():
+                    finite_step = all(torch.isfinite(p.grad).all().item() for group in self.optimizer.param_groups
+                                      for p in group['params'] if p.grad is not None)
+
             self.scaler.step(self.optimizer)
             self.scaler.update()
+
+            if self.fixed_stage1_policy is not None:
+                self.fixed_stage1_policy.update_ema(ema_norms, finite_step and self.scaler.get_scale() >= old_scale)
 
             if self.scheduler_update_every_step:
                 self.lr_scheduler.step()
@@ -1161,6 +1349,21 @@ class Trainer(object):
                         
                 if self.use_tensorboardX:
                     self.writer.add_scalar("train/loss", loss_val, self.global_step)
+                    if self.loss_sil is not None:
+                        self.writer.add_scalar("train/loss_sil", self.loss_sil.item(), self.global_step)
+                    if self.loss_image_grad is not None:
+                        self.writer.add_scalar("train/loss_image_grad", self.loss_image_grad.item(), self.global_step)
+                        self.writer.add_scalar("train/weighted_loss_image_grad", self.weighted_loss_image_grad.item(), self.global_step)
+                        self.writer.add_scalar("train/image_grad_valid_pixels", self.image_grad_valid_pixels, self.global_step)
+                    if self.loss_texture_weighted_grad is not None:
+                        self.writer.add_scalar("train/loss_texture_weighted_grad", self.loss_texture_weighted_grad.item(), self.global_step)
+                        self.writer.add_scalar("train/scaled_loss_texture_weighted_grad", self.scaled_loss_texture_weighted_grad.item(), self.global_step)
+                        for key, value in self.texture_gradient_weight_stats.items():
+                            if value is not None:
+                                self.writer.add_scalar("train/texture_weight_" + key, value, self.global_step)
+                    if self.loss_stage1_depth is not None:
+                        self.writer.add_scalar("train/loss_stage1_depth", self.loss_stage1_depth.item(), self.global_step)
+                        self.writer.add_scalar("train/stage1_depth_valid_pixels", self.stage1_depth_valid_count, self.global_step)
                     self.writer.add_scalar("train/lr", self.optimizer.param_groups[0]['lr'], self.global_step)
 
                 if self.scheduler_update_every_step:
@@ -1173,11 +1376,51 @@ class Trainer(object):
             if self.opt.stage == 1 and self.opt.refine and self.global_step in self.opt.refine_steps:
                 
                 self.log(f'[INFO] refine and decimate mesh at {self.global_step} step')
-                self.model.refine_and_decimate()
+                short_refine = getattr(self.opt, 'stage1_short_compare', False)
+                if short_refine:
+                    start_refinement = time.perf_counter()
+                    before_faces = len(self.model.triangles)
+                    before_vertices = len(self.model.vertices)
+                if self.fixed_stage1_policy is not None:
+                    if self.global_step < self.opt.stage1_policy_start_step:
+                        self.log('[INFO] fixed-policy refinement skipped before configured start step')
+                        continue
+                    record = self.fixed_stage1_policy.refine(self, loader._data)
+                    self.log('[INFO] fixed-policy refinement: {}'.format(None if record is None else {
+                        key: record[key] for key in ('global_step', 'faces_before', 'faces_after', 'requested_count', 'budget', 'actual_added_faces')}))
+                    if record is None:
+                        continue
+                    from nerf.refinement_multibranch import _save_json
+                    event_dir = os.path.join(self.workspace, 'policy_refinement_events')
+                    os.makedirs(event_dir, exist_ok=True)
+                    _save_json(os.path.join(event_dir, 'step_{:09d}.json'.format(self.global_step)), record)
+                else:
+                    os.makedirs(os.path.join(self.workspace, 'mesh_stage0'), exist_ok=True)
+                    self.model.refine_and_decimate()
+                if self.model.refinement_event is not None:
+                    self.model.refinement_event['global_step'] = self.global_step
+
+                if short_refine:
+                    elapsed = time.perf_counter() - start_refinement
+                    self.short_refinement_seconds += elapsed
+                    self.short_refinement_events.append({'global_step': self.global_step,
+                        'faces_before': before_faces, 'faces_after': len(self.model.triangles),
+                        'vertices_before': before_vertices, 'vertices_after': len(self.model.vertices),
+                        'net_face_change': len(self.model.triangles) - before_faces,
+                        'actual_added_faces': record['actual_added_faces'] if self.fixed_stage1_policy is not None else None,
+                        'requested_count': record['requested_count'] if self.fixed_stage1_policy is not None else None,
+                        'refinement_seconds': elapsed})
 
                 # reinit optim since params changed.
                 self.optimizer = self.optimizer_fn(self.model)
                 self.lr_scheduler = self.lr_scheduler_fn(self.optimizer)
+                if short_refine:
+                    # Commit the new topology, policy/event state and fresh optimizer
+                    # together; do not let normal checkpoint rotation remove it.
+                    if hasattr(self, '_short_training_start'):
+                        self.training_seconds = self._short_training_previous + time.time() - self._short_training_start
+                    self.save_checkpoint(name='{}_ep{:04d}_step{:09d}'.format(self.name, self.epoch, self.global_step),
+                                         full=True, best=False, remove_old=False)
 
         if self.ema is not None:
             self.ema.update()
@@ -1300,7 +1543,10 @@ class Trainer(object):
             else:
                 self.stats["results"].append(average_loss) # if no metric, choose best by min loss
 
+            self.last_evaluation_metrics = {}
             for metric in self.metrics:
+                value = metric.measure()
+                self.last_evaluation_metrics[type(metric).__name__] = float(value.item() if torch.is_tensor(value) else value)
                 self.log(metric.report(), style="blue")
                 if self.use_tensorboardX:
                     metric.write(self.writer, self.epoch, prefix="evaluate")
@@ -1321,7 +1567,21 @@ class Trainer(object):
             'global_step': self.global_step,
             'stats': self.stats,
             'stage': self.opt.stage,
+            'training_seconds': getattr(self, 'training_seconds', 0.),
         }
+
+        if self.opt.stage == 1:
+            from nerf.stage1_topology_checkpoint import capture_topology
+            state['stage1_topology'] = capture_topology(self.model)
+            if getattr(self.opt, 'stage1_short_compare', False):
+                state['short_refinement_events'] = self.short_refinement_events
+                state['short_refinement_seconds'] = self.short_refinement_seconds
+            if getattr(self, 'fixed_stage1_policy', None) is not None:
+                state['stage1_fixed_policy'] = self.fixed_stage1_policy.snapshot()
+            if getattr(self.opt, 'stage1_full_report', False):
+                state['stage1_run_identity'] = self.stage1_run_identity
+                state['stage1_training_rng'] = {'python': random.getstate(), 'numpy': np.random.get_state(),
+                    'torch': torch.get_rng_state(), 'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
 
         if self.model.cuda_ray:
             state['mean_density'] = self.model.mean_density
@@ -1386,13 +1646,34 @@ class Trainer(object):
                 return
 
         checkpoint_dict = torch.load(checkpoint, map_location=self.device)
+        if self.opt.stage == 1 and checkpoint_dict.get('stage') == 1:
+            self._pending_training_rng = checkpoint_dict.get('stage1_training_rng')
+            self._pending_stage1_run_identity = checkpoint_dict.get('stage1_run_identity')
+            if getattr(self.opt, 'stage1_fixed_policy', '') and 'stage1_fixed_policy' not in checkpoint_dict:
+                raise ValueError('Cannot resume fixed-policy training from a checkpoint without fixed-policy state')
+            if not getattr(self.opt, 'stage1_fixed_policy', '') and 'stage1_fixed_policy' in checkpoint_dict:
+                raise ValueError('Checkpoint requires its original fixed-policy configuration')
+            self._pending_fixed_policy_state = checkpoint_dict.get('stage1_fixed_policy')
         
         if 'model' not in checkpoint_dict:
             self.model.load_state_dict(checkpoint_dict)
             self.log("[INFO] loaded model.")
             return
 
+        if self.opt.stage == 1 and checkpoint_dict.get('stage') == 1 and 'stage1_topology' in checkpoint_dict:
+            from nerf.stage1_topology_checkpoint import restore_topology
+            offset = checkpoint_dict['model'].get('vertices_offsets')
+            if offset is None:
+                raise ValueError('Stage 1 checkpoint topology is missing vertex offsets')
+            restore_topology(self.model, checkpoint_dict['stage1_topology'], offset, self.device)
+            if self.optimizer_fn is not None:
+                self.optimizer = self.optimizer_fn(self.model)
+                self.lr_scheduler = self.lr_scheduler_fn(self.optimizer)
+
         missing_keys, unexpected_keys = self.model.load_state_dict(checkpoint_dict['model'], strict=False)
+        if 'stage1_topology' in checkpoint_dict and (missing_keys or unexpected_keys):
+            raise ValueError('Stage 1 checkpoint network parameters do not match the restored topology/model: '
+                             'missing {}, unexpected {}'.format(missing_keys, unexpected_keys))
         self.log("[INFO] loaded model.")
         if len(missing_keys) > 0:
             self.log(f"[WARN] missing keys: {missing_keys}")
@@ -1420,25 +1701,37 @@ class Trainer(object):
         self.stats = checkpoint_dict['stats']
         self.epoch = checkpoint_dict['epoch']
         self.global_step = checkpoint_dict['global_step']
+        self.training_seconds = float(checkpoint_dict.get('training_seconds', 0.0))
+        if getattr(self.opt, 'stage1_short_compare', False):
+            if 'short_refinement_events' not in checkpoint_dict or 'short_refinement_seconds' not in checkpoint_dict:
+                raise ValueError('Short comparison checkpoint lacks refinement history and timing')
+            self.short_refinement_events = checkpoint_dict['short_refinement_events']
+            self.short_refinement_seconds = float(checkpoint_dict['short_refinement_seconds'])
         self.log(f"[INFO] load at epoch {self.epoch}, global step {self.global_step}")
         
         if self.optimizer and 'optimizer' in checkpoint_dict:
             try:
                 self.optimizer.load_state_dict(checkpoint_dict['optimizer'])
                 self.log("[INFO] loaded optimizer.")
-            except:
+            except Exception:
+                if 'stage1_topology' in checkpoint_dict:
+                    raise
                 self.log("[WARN] Failed to load optimizer.")
         
         if self.lr_scheduler and 'lr_scheduler' in checkpoint_dict:
             try:
                 self.lr_scheduler.load_state_dict(checkpoint_dict['lr_scheduler'])
                 self.log("[INFO] loaded scheduler.")
-            except:
+            except Exception:
+                if 'stage1_topology' in checkpoint_dict:
+                    raise
                 self.log("[WARN] Failed to load scheduler.")
         
         if self.scaler and 'scaler' in checkpoint_dict:
             try:
                 self.scaler.load_state_dict(checkpoint_dict['scaler'])
                 self.log("[INFO] loaded scaler.")
-            except:
+            except Exception:
+                if 'stage1_topology' in checkpoint_dict:
+                    raise
                 self.log("[WARN] Failed to load scaler.")

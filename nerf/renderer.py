@@ -16,8 +16,7 @@ import nvdiffrast.torch as dr
 
 import xatlas
 import matplotlib.pyplot as plt
-from sklearn.neighbors import NearestNeighbors
-from scipy.ndimage import binary_dilation, binary_erosion
+from nerf.uv_padding import pad_uv_features, quantize_uv_features
 
 from .utils import custom_meshgrid, plot_pointcloud
 from meshutils import *
@@ -116,10 +115,27 @@ class NeRFRenderer(nn.Module):#
             triangles = []
             v_cumsum = [0]
             f_cumsum = [0]
+            recovery_topology = None
+            if getattr(self.opt, 'stage1_recovery_checkpoint', ''):
+                from nerf.stage1_recovery import read_recovery_checkpoint
+                recovery_topology = read_recovery_checkpoint(self.opt.stage1_recovery_checkpoint)['stage1_topology']
+                if (len(recovery_topology['v_cumsum']) != self.cascade + 1 or
+                        len(recovery_topology['f_cumsum']) != self.cascade + 1):
+                    raise ValueError('Recovery mesh cascade count does not match the saved model configuration')
             for cas in range(self.cascade):
                 
                 _updated_mesh_path = os.path.join(self.opt.workspace, 'mesh_stage0', f'mesh_{cas}_updated.ply') if self.opt.mesh == '' else self.opt.mesh
-                if os.path.exists(_updated_mesh_path) and self.opt.ckpt != 'scratch':
+                if recovery_topology is not None:
+                    start_v, end_v = map(int, recovery_topology['v_cumsum'][cas:cas + 2])
+                    start_f, end_f = map(int, recovery_topology['f_cumsum'][cas:cas + 2])
+                    mesh = trimesh.Trimesh(vertices=recovery_topology['vertices'][start_v:end_v].cpu().numpy(),
+                                           faces=recovery_topology['triangles'][start_f:end_f].cpu().numpy() - start_v,
+                                           process=False)
+                elif self.opt.mesh:
+                    if not os.path.isfile(self.opt.mesh):
+                        raise ValueError('Explicit Stage 1 input mesh does not exist: ' + self.opt.mesh)
+                    mesh = trimesh.load(self.opt.mesh, force='mesh', skip_material=True, process=False)
+                elif os.path.exists(_updated_mesh_path) and self.opt.ckpt != 'scratch':
                     mesh = trimesh.load(_updated_mesh_path, force='mesh', skip_material=True, process=False)
                 else: # base (not updated)
                     mesh = trimesh.load(os.path.join(self.opt.workspace, 'mesh_stage0', f'mesh_{cas}.ply'), force='mesh', skip_material=True, process=False)
@@ -147,6 +163,8 @@ class NeRFRenderer(nn.Module):#
             self.triangles_errors = torch.zeros_like(self.triangles[:, 0], dtype=torch.float32).cuda()
             self.triangles_errors_cnt = torch.zeros_like(self.triangles[:, 0], dtype=torch.float32).cuda()
             self.triangles_errors_id = None
+            # Maps each current face to its face index before the latest local update.
+            self.parent_face_id = None
             
         else:
             self.glctx = None
@@ -192,7 +210,7 @@ class NeRFRenderer(nn.Module):#
         print(f'[INFO] update_aabb: {self.aabb_train.cpu().numpy().tolist()}')
 
     @torch.no_grad()
-    def refine_and_decimate(self): #自适应网格细化的核心函数
+    def refine_and_decimate(self, export_mesh=True, candidate_order=None, max_added_faces=None, decision_fn=None): #自适应网格细化的核心函数
         #1.确保当前处于stage1
         assert self.opt.stage > 0
         #2.保存设备信息
@@ -218,14 +236,25 @@ class NeRFRenderer(nn.Module):#
 
         # find a threshold to decide whether we perform subdivision / decimation.
         #7.计算细化和简化阈值 使用误差的百分位数划分三角形
-        thresh_refine = np.percentile(errors[cnt_mask], 90) #表示误差排在前 10% 左右的阈值 errors > thresh_refine 需要细分
+        local_refine = getattr(self.opt, 'refine_mode', 'original') == 'local'
+        if local_refine and not cnt_mask.any():
+            thresh_refine = np.inf
+        else:
+            thresh_refine = np.percentile(errors[cnt_mask], 90) #表示误差排在前 10% 左右的阈值 errors > thresh_refine 需要细分
           
-        thresh_decimate = np.percentile(errors[cnt_mask], 50) #errors < thresh_decimate，可以简化
+        if not local_refine:
+            thresh_decimate = np.percentile(errors[cnt_mask], 50) #errors < thresh_decimate，可以简化
 
         #8.创建网格操作mask
         mask = np.zeros_like(errors) #初始时所有三角形都设置为0：不处理
         mask[(errors > thresh_refine) & cnt_mask] = 2 #高误差区域 2：细分
-        mask[(errors < thresh_decimate) & cnt_mask] = 1 #低误差区域 1：简化
+        if candidate_order is not None:
+            if not local_refine:
+                raise ValueError('Explicit candidates require local refinement')
+            mask[:] = 0
+            mask[candidate_order] = 2
+        if not local_refine:
+            mask[(errors < thresh_decimate) & cnt_mask] = 1 #低误差区域 1：简化
 
         #9.输出要处理的面片数量
         print(f'[INFO] faces to decimate {(mask == 1).sum()}, faces to refine {(mask == 2).sum()}')
@@ -239,13 +268,17 @@ class NeRFRenderer(nn.Module):#
             #11.执行网格简化和细分 这个函数真正修改网格拓扑 
             #refine_decimate_ratio 0.1 低误差区域简化比例 refine_size 0.01 高误差区域细分的边长阈值
             #refine_remesh_size 0.02 简化区域重新网格化的目标边长
-            v, f = decimate_and_refine_mesh(v, f, mask, decimate_ratio=self.opt.refine_decimate_ratio, refine_size=self.opt.refine_size, refine_remesh_size=self.opt.refine_remesh_size)
+            if local_refine:
+                v, f, parent_face_id, event = subdivide_longest_edges(v, f, mask == 2, return_event=True, candidate_order=candidate_order, max_added_faces=max_added_faces, decision_fn=decision_fn)
+            else:
+                v, f = decimate_and_refine_mesh(v, f, mask, decimate_ratio=self.opt.refine_decimate_ratio, refine_size=self.opt.refine_size, refine_remesh_size=self.opt.refine_remesh_size)
             
             # export
             #12.保存更新后的内层网格
             mesh = trimesh.Trimesh(v, f, process=False)
             #创建新的网格对象 mesh_0_updated.ply 用于检查当前自适应细化后的网格
-            mesh.export(os.path.join(self.opt.workspace, 'mesh_stage0', 'mesh_0_updated.ply'))
+            if export_mesh:
+                mesh.export(os.path.join(self.opt.workspace, 'mesh_stage0', 'mesh_0_updated.ply'))
             #13.重新读取网格数据
             v, f = mesh.vertices, mesh.faces
 
@@ -261,6 +294,7 @@ class NeRFRenderer(nn.Module):#
             triangles = []
             v_cumsum = [0]
             f_cumsum = [0]
+            parent_faces = []
 
             #16.遍历每个cascade 
             for cas in range(self.cascade):
@@ -275,11 +309,20 @@ class NeRFRenderer(nn.Module):#
 
                 #18.只细化内层网格
                 if cas == 0:
-                    cur_v, cur_f = decimate_and_refine_mesh(cur_v, cur_f, mask, decimate_ratio=self.opt.refine_decimate_ratio, refine_size=self.opt.refine_size, refine_remesh_size=self.opt.refine_remesh_size)
+                    if local_refine:
+                        cur_v, cur_f, parent_face_id, event = subdivide_longest_edges(cur_v, cur_f, mask == 2, return_event=True, candidate_order=candidate_order, max_added_faces=max_added_faces, decision_fn=decision_fn)
+                    else:
+                        cur_v, cur_f = decimate_and_refine_mesh(cur_v, cur_f, mask, decimate_ratio=self.opt.refine_decimate_ratio, refine_size=self.opt.refine_size, refine_remesh_size=self.opt.refine_remesh_size)
+                elif local_refine:
+                    parent_face_id = np.arange(len(cur_f), dtype=np.int64)
+
+                if local_refine:
+                    parent_faces.append(parent_face_id + self.f_cumsum[cas])
 
                 #19.保存各cascade网格
                 mesh = trimesh.Trimesh(cur_v, cur_f, process=False)
-                mesh.export(os.path.join(self.opt.workspace, 'mesh_stage0', f'mesh_{cas}_updated.ply'))
+                if export_mesh:
+                    mesh.export(os.path.join(self.opt.workspace, 'mesh_stage0', f'mesh_{cas}_updated.ply'))
 
                 #20.将局部网格重新合并 当前网格的面片索引原本是局部索引，需要加上前面网格的顶点数量，转换成全局索引
                 vertices.append(mesh.vertices)
@@ -294,11 +337,15 @@ class NeRFRenderer(nn.Module):#
             f = np.concatenate(triangles, axis=0)
             self.v_cumsum = np.array(v_cumsum)
             self.f_cumsum = np.array(f_cumsum)
+            if local_refine:
+                parent_face_id = np.concatenate(parent_faces)
 
         #三、重新放回GPU
         #23.重新更新顶点和三角形 将更新后的顶点NumPy CPU数组 转换回GPU Float32 Tensor
         self.vertices = torch.from_numpy(v).float().contiguous().to(device) # [N, 3]
         self.triangles = torch.from_numpy(f).int().contiguous().to(device)
+        self.parent_face_id = torch.from_numpy(parent_face_id).to(device) if local_refine else None
+        self.refinement_event = event if local_refine else None
         #24.重置顶点偏移量 因为网格拓扑已经发生改变 新的 vertices_offsets = 0 之后 Stage 1 会继续学习新的顶点偏移
         self.vertices_offsets = nn.Parameter(torch.zeros_like(self.vertices))
 
@@ -408,30 +455,15 @@ class NeRFRenderer(nn.Module):#
             # quantize [0.0, 1.0] to [0, 255]
             #十、量化为8位纹理图
             feats = feats.cpu().numpy()
-            feats = (feats * 255).astype(np.uint8) [0,255]
+            feats = quantize_uv_features(feats)
 
             ### NN search as a queer antialiasing ...
             mask = mask.cpu().numpy()
 
             #十一、填充UV边界空间
             #1.膨胀得到待填充区域
-            inpaint_region = binary_dilation(mask, iterations=3)#对有效区域进行膨胀，得到网格边界附近的区域
-            inpaint_region[mask] = 0 #去掉原本已经有效的区域，只保留外部附近的空白区域
-
-            #2.获取有效区域边界 经过腐蚀后，只保留有效区域靠近边界的一圈像素 这些边界像素作为纹理填充的搜索源
-            search_region = mask.copy()
-            not_search_region = binary_erosion(search_region, iterations=2)
-            search_region[not_search_region] = 0
-
-            #3.获取坐标
-            search_coords = np.stack(np.nonzero(search_region), axis=-1) #可用于搜索的有效纹理坐标
-            inpaint_coords = np.stack(np.nonzero(inpaint_region), axis=-1) #需要填充的空白坐标
-
-            #4.最近邻填充 建立 KD-tree 为每个空白像素寻找最近的有效边界像素
-            knn = NearestNeighbors(n_neighbors=1, algorithm='kd_tree').fit(search_coords)
-            _, indices = knn.kneighbors(inpaint_coords)
-
-            feats[tuple(inpaint_coords.T)] = feats[tuple(search_coords[indices[:, 0]].T)]
+            feats, padding_stats = pad_uv_features(feats, mask)
+            print('[INFO] UV padding shapes: {}'.format(padding_stats))
             #使用最近有效像素的特征填充空白区域 这不是严格意义上的神经网络抗锯齿，而是利用最近邻搜索减少纹理边缘的黑缝和采样空洞
 
             # do ssaa after the NN search, in numpy
@@ -448,9 +480,11 @@ class NeRFRenderer(nn.Module):#
 
             #十四、保存两张纹理图
             #feat0：基础颜色/漫反射特征；
-            cv2.imwrite(os.path.join(path, f'feat0_{cas}.png'), feats0, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level])
+            if not cv2.imwrite(os.path.join(path, f'feat0_{cas}.png'), feats0, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level]):
+                raise OSError('Failed to write UV texture feat0_{}.png in {}'.format(cas, path))
             #feat1：用于高光或可见性计算的特征。
-            cv2.imwrite(os.path.join(path, f'feat1_{cas}.png'), feats1, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level])
+            if not cv2.imwrite(os.path.join(path, f'feat1_{cas}.png'), feats1, [int(cv2.IMWRITE_PNG_COMPRESSION), png_compression_level]):
+                raise OSError('Failed to write UV texture feat1_{}.png in {}'.format(cas, path))
 
             # save obj (v, vt, f /)
             #十五、创建OBJ和MTL文件
@@ -895,13 +929,14 @@ class NeRFRenderer(nn.Module):#
         #五、保存最终结果
         results['depth'] = depth
         results['image'] = image
-
+        results['weights_sum'] = weights_sum.view(*prefix)
         return results
     
     # phase 2 mesh光栅化渲染
     #先将当前三角网格光栅化到图像平面，再利用 NeRF 网络预测网格表面的颜色，最后得到渲染图像、深度和三角形索引
     #1.函数输入 MVP:	Model-View-Projection 模型视图投影矩阵 h0:原始图像高度 w0:原始图像宽度
-    def render_stage1(self, rays_o, rays_d, mvp, h0, w0, index=None, bg_color=None, shading='full', **kwargs):
+    def render_stage1(self, rays_o, rays_d, mvp, h0, w0, index=None, bg_color=None, shading='full',
+                      depth_definition=None, camera_pose=None, **kwargs):
         #2.保存图像原始形状
         prefix = rays_d.shape[:-1]
         #3.展平观察方向 [H, W, 3] → [H×W, 3] 每个像素对应一个观察方向
@@ -975,6 +1010,21 @@ class NeRFRenderer(nn.Module):#
         #15.插值得到物体掩码 给每个顶点设置值 1，然后插值得到像素掩码 [1, H, W, 1]
         #mask > 0：像素落在网格表面 mask = 0：像素没有被网格覆盖
         mask, _ = dr.interpolate(torch.ones_like(vertices[:, :1]).unsqueeze(0), rast, self.triangles) # [1, H, W, 1]
+        if depth_definition is not None:
+            if depth_definition not in ('camera_z', 'ray_distance') or camera_pose is None:
+                raise ValueError('Stage 1 metric depth requires a camera pose and explicit definition')
+            camera = camera_pose.reshape(-1, 4, 4)[0].float()
+            displacement = xyzs[0].float() - camera[:3, 3]
+            if depth_definition == 'camera_z':
+                surface_depth = (displacement * -camera[:3, 2]).sum(-1, keepdim=True)
+            else:
+                surface_depth = torch.linalg.vector_norm(displacement, dim=-1, keepdim=True)
+            surface_hit = mask[0] > 0
+            if self.opt.ssaa > 1:
+                surface_depth = scale_img_hwc(surface_depth, (h0, w0), mag='nearest', min='nearest')
+                surface_hit = scale_img_hwc(surface_hit.float(), (h0, w0), mag='nearest', min='nearest') > 0
+            results['surface_depth'] = surface_depth.reshape(*prefix)
+            results['surface_depth_hit'] = surface_hit.reshape(*prefix)
         #16.展平掩码和三维坐标  后面只对网格覆盖的像素计算颜色
         mask_flatten = (mask > 0).view(-1) #[H*W]
         xyzs = xyzs.view(-1, 3) #[H*W,3]
@@ -982,8 +1032,19 @@ class NeRFRenderer(nn.Module):#
         #六、预测网格颜色
         #17.初始化RGB图像 创建全黑图像
         rgbs = torch.zeros(h * w, 3, device=device, dtype=torch.float32)
+        # The UV route is intentionally internal until checkpointing and
+        # topology updates are connected atomically. Default behavior is unchanged.
+        if getattr(self, 'uv_joint_enabled', False):
+            from .uv_refinement import shade_uv_fragments
+            if not all(hasattr(self, key) for key in ('uv_appearance', 'uv_vertices', 'uv_faces')):
+                raise RuntimeError('UV joint renderer is missing atlas or UV topology')
+            if self.uv_faces.shape != self.triangles.shape:
+                raise RuntimeError('UV face topology does not match geometry')
+            uv_rgb = shade_uv_fragments(self.uv_appearance, self.uv_vertices, self.uv_faces,
+                                         rast, dirs.view(h, w, 3), dr.interpolate)
+            rgbs = uv_rgb.reshape(-1, 3).float()
         #18.只处理有效网格像素
-        if mask_flatten.any():
+        elif mask_flatten.any():
           #19.调用NeRF颜色网络
             with torch.cuda.amp.autocast(enabled=self.opt.fp16):
                 mask_rgbs, masked_specular = self.rgb( # 调用 rgb() 根据网格表面点和观察方向预测颜色
@@ -1036,6 +1097,9 @@ class NeRFRenderer(nn.Module):#
         #训练时，程序根据：当前像素属于哪个三角形，把像素误差累积到对应三角形上：像素误差 → 三角形误差，
         #误差大的三角形后续会被细分，误差小的区域可能被简化
         self.triangles_errors_id = trig_id
+        if (getattr(self.opt, 'refine_multiround', False) or getattr(self.opt, 'refine_multibranch_eval', False)
+                or getattr(self, '_capture_refinement_observation', False)):
+            self.refinement_alpha = (1 - T).detach().reshape(*prefix)
         
         #十一、合成背景
         #33.加入背景颜色
@@ -1049,6 +1113,9 @@ class NeRFRenderer(nn.Module):#
         #十三、返回结果
         results['depth'] = depth
         results['image'] = image
+        # T has passed through antialiasing and optional SSAA downsampling.
+        # Antialias supplies the position gradient; do not detach this tensor.
+        results['alpha'] = (1 - T).reshape(*prefix)
 
         # tmp: visualize accumulated triangle error by abusing depth
         # error_val = self.triangles_errors[trig_id.view(-1)].view(*prefix)

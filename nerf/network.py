@@ -120,6 +120,12 @@ class NeRFNetwork(NeRFRenderer):
 
         params = super().get_params(lr)
 
+        if getattr(self, 'uv_joint_enabled', False):
+            if not hasattr(self, 'uv_appearance'):
+                raise RuntimeError('UV joint optimizer is missing appearance atlas')
+            params.append({'params': self.uv_appearance.parameters(), 'lr': lr})
+            return params
+
         params.extend([
             {'params': self.encoder.parameters(), 'lr': lr},
             {'params': self.encoder_color.parameters(), 'lr': lr},
