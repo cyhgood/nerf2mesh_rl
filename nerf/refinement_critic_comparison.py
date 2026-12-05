@@ -86,6 +86,9 @@ def graph_rows(episode, targets):
                 np.any(ids >= len(target)) or not np.array_equal(inverse[ids], np.arange(len(ids)))):
             raise ValueError('Invalid saved face/graph mapping')
         executed = {int(e['requester_face']) for e in t['event']['edge_events']}
+        passive = set(map(int, t['event'].get('passive_faces', [])))
+        if (executed & passive or any(face < 0 or face >= len(target) for face in executed | passive)):
+            raise ValueError('Invalid or overlapping executed and passive face IDs')
         budgets = np.asarray(graph['node_features'])[:, 6].astype(np.float32).copy()
         visible = np.asarray(t['visible'], dtype=np.int64)
         remaining = np.asarray(t['remaining_budget'])
@@ -97,12 +100,40 @@ def graph_rows(episode, targets):
                     raise ValueError('Candidate budget or graph mapping invalid')
                 budgets[inverse[face]] = value / t['round_budget']
         rows.append({'graph': graph, 'values': target[ids], 'valid': np.isfinite(target[ids]),
-                     'executed': np.isin(ids, list(executed)), 'episode_id': episode['episode_id'],
+                     'executed': np.isin(ids, list(executed)), 'passive': np.isin(ids, list(passive)), 'episode_id': episode['episode_id'],
                      'budgets': budgets, 'valid_targets_outside_graph': int(np.isfinite(target).sum() - np.isfinite(target[ids]).sum())})
     return rows
 
 
-def compare_fold(train, validation, *, steps, lr, seed):
+def target_distribution(y):
+    y = np.asarray(y, dtype=np.float64)
+    return {'count': len(y), 'mean': float(y.mean()) if len(y) else None,
+            'std': float(y.std()) if len(y) else None, 'min': float(y.min()) if len(y) else None,
+            'median': float(np.median(y)) if len(y) else None, 'max': float(y.max()) if len(y) else None}
+
+
+def _evaluate_rows(rows, model, mean, scale):
+    targets, outputs, active, passive = [], [], [], []
+    with torch.no_grad():
+        for row in rows:
+            valid = row['valid']
+            targets.extend(row['values'][valid].tolist())
+            active.extend(row['executed'][valid].tolist())
+            passive.extend(row['passive'][valid].tolist())
+            if model is None:
+                outputs.extend([mean] * int(valid.sum()))
+            else:
+                predicted = model.values(row['graph'], row['budgets']).cpu().numpy()[valid] * scale + mean
+                outputs.extend(predicted.tolist())
+    y, p = np.asarray(targets), np.asarray(outputs)
+    active, passive = np.asarray(active, dtype=bool), np.asarray(passive, dtype=bool)
+    masks = {'all_valid_faces': np.ones(len(y), dtype=bool), 'executed_faces': active,
+             'passive_faces': passive, 'other_faces': ~(active | passive)}
+    return {name: {**metrics(y[mask], p[mask]), 'target_distribution': target_distribution(y[mask])}
+            for name, mask in masks.items()}
+
+
+def compare_fold(train, validation, *, steps, lr, seed, checkpoints=None):
     train_values = np.concatenate([row['values'][row['valid']] for row in train])
     if not len(train_values):
         raise ValueError('Training fold has no valid face targets')
@@ -110,14 +141,25 @@ def compare_fold(train, validation, *, steps, lr, seed):
     scale = float(train_values.std())
     if scale < 1e-8:
         scale = 1.
-    results = {}
+    checkpoints = sorted(set(checkpoints if checkpoints is not None else [0, steps]))
+    if not checkpoints or checkpoints[0] != 0 or checkpoints[-1] != steps or any(s < 0 or s > steps for s in checkpoints):
+        raise ValueError('Checkpoints must include 0 and the final step')
+    curve = {'baseline': [{'step': step, 'train': _evaluate_rows(train, None, mean, scale),
+                           'validation': _evaluate_rows(validation, None, mean, scale)} for step in checkpoints]}
+    results = {'baseline': curve['baseline'][-1]['validation']}
     for name, cls in (('face', lambda: FFTFaceValueGNN(detail=True, detail_window='paired_capacity')),
                       ('global', GlobalFFTFaceValueGNN)):
         torch.manual_seed(seed)
         model = cls()
         optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         count = sum(int(row['valid'].sum()) for row in train)
-        for _ in range(steps):
+        snapshots = []
+        for step in range(steps + 1):
+            if step in checkpoints:
+                snapshots.append({'step': step, 'train': _evaluate_rows(train, model, mean, scale),
+                                  'validation': _evaluate_rows(validation, model, mean, scale)})
+            if step == steps:
+                break
             optimizer.zero_grad()
             for row in train:
                 valid = row['valid']
@@ -126,18 +168,7 @@ def compare_fold(train, validation, *, steps, lr, seed):
                     target = torch.as_tensor((row['values'][valid] - mean) / scale, dtype=predictions.dtype)
                     ((predictions - target).square().sum() / count).backward()
             optimizer.step()
-        results[name] = model
-    target, predictions, active = [], {'face': [], 'global': [], 'baseline': []}, []
-    with torch.no_grad():
-        for row in validation:
-            valid = row['valid']
-            target.extend(row['values'][valid].tolist())
-            active.extend(row['executed'][valid].tolist())
-            predictions['baseline'].extend([mean] * int(valid.sum()))
-            for name, model in results.items():
-                values = model.values(row['graph'], row['budgets']).cpu().numpy()[valid] * scale + mean
-                predictions[name].extend(values.tolist())
-    target, active = np.asarray(target), np.asarray(active, dtype=bool)
-    return {name: {'all_valid_faces': metrics(target, p),
-                   'executed_faces': metrics(target[active], np.asarray(p)[active])}
-            for name, p in predictions.items()}
+        curve[name] = snapshots
+        results[name] = snapshots[-1]['validation']
+    results['curve'] = curve
+    return results

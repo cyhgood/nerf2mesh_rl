@@ -28,3 +28,22 @@ nodes and for executed requesters. Valid target faces missing from the recorded
 graph are counted separately. Compare MSE, MAE, explained variance and
 correlation within each target and fold; different target scales make cross-target
 MSE comparisons misleading. No model here is a stop-state value estimator.
+
+For the short area-return learning-curve diagnostic and a concise summary:
+
+```bash
+python scripts/compare_episode_critics.py --episodes /path/to/episodes.pt \
+  --output /path/to/new_area_curves.json --targets area --steps 10 \
+  --checkpoints 0 1 5 10 --lr 0.001 --seed 42
+python scripts/summarize_episode_critics.py /path/to/new_area_curves.json
+```
+
+At each specified step, including before training, the report gives the same
+face critic, graph-summary critic and training-mean baseline on both folds'
+training and validation sets. Valid graph faces are partitioned by the recorded
+round event into executed requesters, passive split neighbors, and all others.
+Each category includes target distribution and prediction metrics; empty
+categories and undefined variance or correlation are reported as null. The
+training objective remains the mean loss over all valid graph faces, regardless
+of category. A trend in these two source-held-out folds is not evidence of
+cross-scene generalization.

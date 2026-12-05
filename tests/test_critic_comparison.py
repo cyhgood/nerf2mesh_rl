@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from nerf.refinement_critic_comparison import checked_returns
+from nerf.refinement_critic_comparison import checked_returns, graph_rows, metrics
 from nerf.refinement_fft import FFT_CAPACITY_FEATURE_VERSION
 from nerf.refinement_gnn import fft_detail_width
 from nerf.refinement_rl import file_sha256
@@ -27,7 +27,7 @@ def episode(source, identifier):
             'transitions': [
                 {'faces_before': 2, 'faces_after': 3, 'reward': np.array([1., 2.]),
                  'parent_face_id': np.array([0, 0, 1]), 'child_areas': np.array([.2, .8, 1.]),
-                 'policy_graph': graph(2), 'event': {'added_faces': 1, 'edge_events': [{'requester_face': 0}]},
+                 'policy_graph': graph(2), 'event': {'added_faces': 1, 'edge_events': [{'requester_face': 0}], 'passive_faces': [1]},
                  'visible': np.array([0]), 'remaining_budget': np.array([2]), 'round_budget': 2},
                 {'faces_before': 3, 'faces_after': 3, 'reward': np.array([3., 5., 7.]),
                  'parent_face_id': np.arange(3), 'child_areas': np.ones(3),
@@ -48,6 +48,18 @@ def test_strict_count_mapping_propagates_missing_without_zero_fill():
     data[0]['parent_face_id'][0] = 2
     with pytest.raises(ValueError, match='parent indices'):
         checked_returns(data, .5)
+
+
+def test_face_roles_reject_overlap_and_undefined_metrics():
+    source = {'bootstrap_sha256': 'a'}
+    item = episode(source, 1)
+    targets, _ = checked_returns(item['transitions'], .5)
+    item['transitions'][0]['event']['passive_faces'] = [0]
+    with pytest.raises(ValueError, match='overlapping'):
+        graph_rows(item, targets['area'])
+    assert metrics([], [])['mse'] is None
+    assert metrics([1., 1.], [2., 3.])['explained_variance'] is None
+    assert metrics([1., 1.], [2., 3.])['correlation'] is None
 
 
 def test_read_only_two_source_folds_and_metrics(tmp_path):
@@ -72,3 +84,15 @@ def test_read_only_two_source_folds_and_metrics(tmp_path):
                 assert models['face'][metric]['count'] == models['global'][metric]['count'] == models['baseline'][metric]['count']
             assert models['face']['all_valid_faces']['count'] == 5
             assert models['face']['executed_faces']['count'] == 1
+            assert models['face']['passive_faces']['count'] == 1
+            assert models['face']['other_faces']['count'] == 3
+            for name in ('face', 'global', 'baseline'):
+                assert [row['step'] for row in models['curve'][name]] == [0, 1]
+                for row in models['curve'][name]:
+                    for split in ('train', 'validation'):
+                        assert row[split]['all_valid_faces']['count'] == 5
+                        assert row[split]['executed_faces']['target_distribution']['count'] == 1
+                        assert row[split]['executed_faces']['correlation'] is None
+    summary = subprocess.run([sys.executable, 'scripts/summarize_episode_critics.py', str(report)],
+                             check=True, capture_output=True, text=True)
+    assert 'passive_faces: n=1' in summary.stdout
