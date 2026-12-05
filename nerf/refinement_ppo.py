@@ -228,7 +228,9 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
                    'advantage_std_before': std if len(raw) else None,
                    'valid_critic_samples': sum(len(x['critic_nodes']) for x in batch),
                    'baseline_mode': 'critic' if critic is not None else 'leave_one_out',
-                   'update_skipped_reason': ('fewer_than_two_valid_decisions' if critic is None and len(valid_decisions) < 2 else None),
+                   'update_skipped_reason': ('fewer_than_two_valid_decisions' if critic is None and len(valid_decisions) < 2
+                                             else 'no_valid_actor_samples' if not len(raw) else None),
+                   'actor_update_skipped': not bool(len(raw)),
                    'return_distribution': distribution([s['target'] for s in valid_decisions]),
                    'baseline_distribution': distribution([s['baseline'] for s in valid_decisions]),
                    'raw_advantage_distribution': distribution([s['raw_advantage'] for s in valid_decisions]),

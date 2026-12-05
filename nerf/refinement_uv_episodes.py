@@ -275,8 +275,6 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
                                for item in collection for t in item['transitions']]
                 batch, stats = prepare_ppo_batch(actor, critic, transitions,
                                                  [value for values in returns for value in values])
-                if stats['valid_actor_samples'] == 0:
-                    raise ValueError('PPO episode batch has no valid actor samples; update was not committed')
                 offset = 0
                 for item, values in zip(collection, returns):
                     items = batch[offset:offset + len(item['transitions'])]

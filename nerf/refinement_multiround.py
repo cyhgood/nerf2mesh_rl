@@ -1457,8 +1457,6 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         from nerf.refinement_ppo import prepare_ppo_batch, ppo_update, paired_credit_breakdown
         ppo_start = time.perf_counter() if short_comparison else None
         batch, batch_stats = prepare_ppo_batch(policy, critic, transitions, returns)
-        if short_comparison and ppo_baseline == 'critic' and batch_stats['valid_actor_samples'] == 0:
-            raise ValueError('Short PPO batch has no executed request with a valid return; refusing to claim a policy update')
         def audit_ppo_epoch(epoch, metrics):
             # Separate, write-once diagnostics: never alter resumable trajectory state.
             name = 'audit_ppo_update_{:04d}_epoch_{:04d}.pt'.format(len(ppo_history) + 1, epoch)
