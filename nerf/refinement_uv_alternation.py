@@ -40,6 +40,53 @@ def _pinned(geometry, corners, count):
 UV_MIN_ABS_DETERMINANT = 1e-12
 
 
+def uv_feasible_step(uv, direction, faces, max_step):
+    """Bound a ray by atlas edges and the first signed-area threshold crossing."""
+    uv = np.asarray(uv, dtype=np.longdouble)
+    direction = np.asarray(direction, dtype=np.longdouble)
+    limits = np.full(uv.shape, np.inf, dtype=np.longdouble)
+    np.divide(1 - uv, direction, out=limits, where=direction > 0)
+    np.divide(-uv, direction, out=limits, where=direction < 0)
+    index = np.unravel_index(np.argmin(limits), limits.shape)
+    boundary = limits[index]
+
+    e = _edges(uv[faces])
+    d = _edges(direction[faces])
+    det = _det(e)
+    sign = np.sign(det)
+    a = sign * _det(d)
+    b = sign * (d[:, 0, 0] * e[:, 1, 1] + e[:, 0, 0] * d[:, 1, 1]
+                - d[:, 0, 1] * e[:, 1, 0] - e[:, 0, 1] * d[:, 1, 0])
+    c = np.abs(det) - UV_MIN_ABS_DETERMINANT
+    roots = np.full(len(faces), np.inf, dtype=np.longdouble)
+    linear = (a == 0) & (b < 0)
+    roots[linear] = -c[linear] / b[linear]
+    disc = b * b - 4 * a * c
+    quadratic = (a != 0) & (disc >= 0)
+    q = np.zeros_like(a)
+    q[quadratic] = -.5 * (b[quadratic] + np.copysign(np.sqrt(disc[quadratic]), b[quadratic]))
+    for numerator, denominator in ((q, a), (c, q)):
+        candidate = np.full_like(a, np.inf)
+        np.divide(numerator, denominator, out=candidate, where=quadratic & (denominator != 0))
+        candidate[candidate <= 0] = np.inf
+        roots = np.minimum(roots, candidate)
+    face = int(np.argmin(roots))
+    area_bound = roots[face]
+    if boundary <= area_bound:
+        bound, reason, item = boundary, 'atlas_boundary', {'vertex': int(index[0]), 'axis': int(index[1])}
+    else:
+        bound, reason, item = area_bound, 'triangle_area', {'face': face}
+    details = {'atlas_boundary': {'upper_bound': float(boundary) if np.isfinite(boundary) else None,
+                                   'vertex': int(index[0]), 'axis': int(index[1])},
+               'triangle_area': {'upper_bound': float(area_bound) if np.isfinite(area_bound) else None,
+                                 'face': face}}
+    if not np.isfinite(bound):
+        return {'reason': 'configured_step', 'upper_bound': None, 'initial_step': float(max_step), **details}
+    return {'reason': reason if .99 * bound < max_step else 'configured_step', **item,
+            'upper_bound': float(bound), 'initial_step': float(min(max_step, max(0., .99 * bound))),
+            'safety_factor': .99, **details}
+
+
 def uv_face_issues(det, reference_det=None):
     finite = np.isfinite(det)
     issues = {'nonfinite_uv_area': ~finite, 'degenerate_uv': finite & (det == 0),
@@ -223,10 +270,11 @@ def relax_uv(model, observations, steps, lr, *, rgb_loss=None, distortion_weight
                 record['reasons']['non_descent_direction'] = 1
                 break
             search = {'initial_energy': current['objective'], 'directional_derivative': slope, 'candidates': []}
+            search['feasible_step'] = uv_feasible_step(before.cpu().numpy(), direction.cpu().numpy(), corners, lr)
             record['line_search'].append(search)
             accepted = False
             for backtrack in range(12):
-                step_size = lr * (.5 ** backtrack)
+                step_size = search['feasible_step']['initial_step'] * (.5 ** backtrack)
                 with torch.no_grad():
                     param.copy_(before + step_size * direction)
                     param[fixed] = before[fixed]

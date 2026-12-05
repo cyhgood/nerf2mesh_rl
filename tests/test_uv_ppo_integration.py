@@ -782,7 +782,7 @@ class UVPPOTest(unittest.TestCase):
             for key in ('uv_state', 'mesh_optimizer', 'mesh_scheduler', 'scaler', 'policy',
                         'policy_optimizer', 'ppo_critic', 'generator_state', 'ppo_rng_state', 'vertex_mapping'):
                 self.assertIn(key, checkpoint)
-            self.assertEqual(checkpoint['config']['uv_alternation']['solver'], 'lbfgs_backtracking_endpoint_v1')
+            self.assertEqual(checkpoint['config']['uv_alternation']['solver'], 'lbfgs_feasible_backtracking_endpoint_v2')
             run_ppo_bootstrap(make(partial, partial / 'trajectory.pt'), data, data)
             result = compare_runs(str(continuous / 'trajectory.pt'), str(partial / 'trajectory.pt'))
             self.assertTrue(result['match'], result['failures'])

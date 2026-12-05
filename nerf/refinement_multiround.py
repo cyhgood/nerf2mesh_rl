@@ -693,7 +693,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         config['uv_alternation'] = {'version': UV_ALTERNATION_VERSION, 'steps': alternate,
                                     'pre_steps': opt.refine_uv_pre_steps, 'lr': opt.refine_uv_alternate_lr}
         if getattr(opt, 'refine_uv_solver', 'adam') == 'lbfgs':
-            config['uv_alternation']['solver'] = 'lbfgs_backtracking_endpoint_v1'
+            config['uv_alternation']['solver'] = 'lbfgs_feasible_backtracking_endpoint_v2'
         if getattr(opt, 'refine_uv_objective', 'distortion') == 'rgb_distortion':
             config['uv_alternation'].update(objective='rgb_distortion_v1',
                                             distortion_weight=opt.refine_uv_distortion_weight)

@@ -238,6 +238,7 @@ def test_lbfgs_backtracking_accepts_safe_decrease_and_rolls_back_rejected_steps(
     assert result['accepted'] > 0
     assert result['energy_after'] < result['energy_before']
     assert result['line_search'][0]['candidates'][-1]['reason'] is None
+    assert result['line_search'][0]['candidates'][0]['step_size'] == result['line_search'][0]['feasible_step']['initial_step']
     assert 'endpoints only' in result['feasibility']
     torch.testing.assert_close(model.uv_vertices[:4], initial[:4], rtol=0, atol=0)
 
@@ -249,6 +250,33 @@ def test_lbfgs_backtracking_accepts_safe_decrease_and_rolls_back_rejected_steps(
     assert len(rejected['line_search'][0]['candidates']) == 12
     assert all(row['reason'] == 'uv_triangle_overlap' for row in rejected['line_search'][0]['candidates'])
     torch.testing.assert_close(model.uv_vertices, initial, rtol=0, atol=0)
+
+
+def test_feasible_step_bounds_boundary_and_first_area_crossing():
+    from nerf.refinement_uv_alternation import uv_feasible_step, UV_MIN_ABS_DETERMINANT
+    faces = np.array([[0, 1, 2]])
+    uv = np.array([[.2, .2], [.8, .2], [.2, .8]])
+    direction = np.array([[0., 0.], [1., 0.], [0., 0.]])
+    bound = uv_feasible_step(uv, direction, faces, 1.)
+    assert bound['reason'] == 'atlas_boundary' and bound['vertex'] == 1
+    assert np.isclose(bound['upper_bound'], .2)
+    assert np.isclose(bound['initial_step'], .198)
+
+    # Both moving edges reverse, so the endpoint can have the original
+    # orientation after passing through a degenerate triangle twice.
+    direction = np.array([[0., 0.], [-1., 0.], [0., -2.]])
+    bound = uv_feasible_step(uv, direction, faces, 1.)
+    assert bound['reason'] == 'triangle_area' and bound['face'] == 0
+    assert bound['upper_bound'] < .3
+    candidate = uv + bound['initial_step'] * direction
+    edges = candidate[faces[0, 1:]] - candidate[faces[0, 0]]
+    assert np.linalg.det(edges) > UV_MIN_ABS_DETERMINANT
+
+    # A linear signed-area trajectory has the same threshold semantics.
+    direction = np.array([[0., 0.], [0., 0.], [0., -1.]])
+    bound = uv_feasible_step(uv, direction, faces, 1.)
+    assert bound['reason'] == 'triangle_area'
+    assert np.isclose(bound['upper_bound'], .6)
 
 
 def test_lbfgs_failed_later_search_keeps_prior_accepted_update():
