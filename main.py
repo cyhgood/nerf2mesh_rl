@@ -203,6 +203,7 @@ if __name__ == '__main__':
                         help='embed Blender train/val file and camera-setting hashes in a new UV bootstrap')
     parser.add_argument('--refine_ppo_bootstrap_steps', type=int, default=0, help='optimize Stage 1 from Stage 0 and initial mesh before PPO collection')
     parser.add_argument('--refine_rank_stop', action='store_true', help='include a learned categorical stop action')
+    parser.add_argument('--refine_rank_stop_state', action='store_true', help='use versioned candidate-summary stop policy (PPO only)')
     parser.add_argument('--refine_min_face_area', type=float, default=1e-12, help='minimum valid triangle area')
     parser.add_argument('--refine_gradient_ema_beta', type=float, default=0.9, help='vertex gradient EMA decay')
     parser.add_argument('--refine_gradient_ema_warmup_steps', type=int, default=0, help='optimization steps used to initialize vertex gradient EMA before the first refinement')

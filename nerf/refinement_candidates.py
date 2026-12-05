@@ -163,11 +163,12 @@ class CategoricalFaceDecisions(SequentialFaceDecisions):
         with torch.no_grad():
             if self._cached_budget != remaining:
                 self._cached_logits = self.policy.score(self.embeddings, np.full(len(self.candidates), fraction, dtype=np.float32))
-                self._cached_stop = self.policy.stop_score(fraction).reshape(1) if self.allow_stop else None
                 self._cached_budget = remaining
             logits = self._cached_logits[torch.as_tensor(indices)]
             if self.allow_stop:
-                logits = torch.cat((logits, self._cached_stop))
+                stop = (self.policy.stop_score(fraction, self.embeddings[indices])
+                        if getattr(self.policy, 'stateful_stop', False) else self.policy.stop_score(fraction))
+                logits = torch.cat((logits, stop.reshape(1)))
             if not torch.isfinite(logits).all():
                 raise ValueError('Categorical policy produced nonfinite logits')
             log_prob = torch.log_softmax(logits, dim=0)
@@ -187,6 +188,9 @@ class CategoricalFaceDecisions(SequentialFaceDecisions):
                                    'candidate_faces': self.candidates[indices].tolist(),
                                    'round_budget': int(self.budget),
                                    'state_version': 'categorical_stop_state_v1'}
+                if getattr(self.policy, 'stateful_stop', False):
+                    self.stop_event['policy_version'] = 'candidate_summary_v1'
+                    self.stop_event['value'] = float(self.policy.stop_value(fraction, self.embeddings[indices]))
                 return None
             index = int(indices[choice])
             self._pending = (index, remaining, float(log_prob[choice].exp()), float(log_prob[choice]))

@@ -111,7 +111,8 @@ def run_uv_episodes(trainer, train_data, val_data, selection, evaluation):
               'evaluation_views': evaluation, 'episodes_per_update': per_update, 'updates': updates,
               'options': {key: value for key, value in vars(opt).items()
                           if key not in ('refine_multiround_resume', 'refine_experiment_output', 'ckpt',
-                                         'refine_ppo_source_manifest', 'refine_record_dataset_provenance')}}
+                                         'refine_ppo_source_manifest', 'refine_record_dataset_provenance')
+                          and not (key == 'refine_rank_stop_state' and not value)}}
     if registry is not None:
         config['source_registry'] = registry
     for name in ('refine_ppo_init_actor', 'refine_ppo_init_critic'):

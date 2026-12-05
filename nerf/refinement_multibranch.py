@@ -32,6 +32,10 @@ def probability_distribution(values):
 def load_trajectory_policy(path, checkpoint_hash, mesh_hash):
     trajectory = torch.load(path, map_location='cpu')
     config = trajectory.get('config', {})
+    if config.get('stop_policy_version') not in (None, 'candidate_summary_v1'):
+        raise ValueError('Unsupported stop policy version')
+    if config.get('stop_policy_version') and not config.get('allow_stop'):
+        raise ValueError('Stop policy version requires stop actions')
     if config.get('checkpoint_sha256') != checkpoint_hash or config.get('mesh_sha256') != mesh_hash:
         raise ValueError('Policy trajectory does not match the Stage 1 checkpoint and mesh hashes')
     if 'policy' not in trajectory:
@@ -58,9 +62,10 @@ def load_trajectory_policy(path, checkpoint_hash, mesh_hash):
             window = FFT_DETAIL_WINDOWS.get(architecture, 'same_face')
             if config.get('fft_config', {}).get('detail_window', 'same_face') != window:
                 raise ValueError('FFT policy checkpoint detail window does not match its architecture')
-            policy = RankedFFTFacePolicy(detail=architecture in FFT_DETAIL_WINDOWS, detail_window=window)
+            policy = RankedFFTFacePolicy(detail=architecture in FFT_DETAIL_WINDOWS, detail_window=window,
+                                         stateful_stop=config.get('stop_policy_version') == 'candidate_summary_v1')
         elif architecture == RANK_POLICY_VERSION:
-            policy = RankedTextureFacePolicy()
+            policy = RankedTextureFacePolicy(stateful_stop=config.get('stop_policy_version') == 'candidate_summary_v1')
         elif architecture == TEXTURE_POLICY_VERSION:
             policy = TextureFacePolicy()
         else:

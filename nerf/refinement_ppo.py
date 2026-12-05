@@ -129,7 +129,9 @@ def _condition(policy, hidden, removal, step, allow_stop):
     scores = policy.score(hidden[torch.as_tensor(active, dtype=torch.long)],
                           torch.full((len(active),), fraction, dtype=hidden.dtype, device=hidden.device))
     if allow_stop:
-        scores = torch.cat((scores, policy.stop_score(fraction).reshape(1)))
+        stop = (policy.stop_score(fraction, hidden[torch.as_tensor(active, dtype=torch.long)])
+                if getattr(policy, 'stateful_stop', False) else policy.stop_score(fraction))
+        scores = torch.cat((scores, stop.reshape(1)))
     log_probs = torch.log_softmax(scores, dim=0)
     return log_probs[choice], -(log_probs.exp() * log_probs).sum()
 
@@ -166,6 +168,17 @@ def prepare_ppo_batch(actor, critic, transitions, returns, log_tolerance=2e-5):
                     raise ValueError('PPO old log probability does not match replayed sampling state')
                 step['target'] = None; step['old_value'] = None; step['baseline'] = None; step['raw_advantage'] = None; step['advantage'] = None
                 face = step['face']
+                if face is None and getattr(actor, 'stateful_stop', False):
+                    active = np.flatnonzero(removal >= step['time'])
+                    stop_value = actor.stop_value(step['budget'], hidden[torch.as_tensor(active, dtype=torch.long)])
+                    if not torch.isfinite(stop_value):
+                        raise ValueError('PPO stop value is nonfinite')
+                    saved_stop = transition['stop_event']
+                    if (saved_stop.get('policy_version') != 'candidate_summary_v1' or
+                            not np.isfinite(saved_stop.get('value', np.nan)) or
+                            abs(float(stop_value) - saved_stop['value']) > log_tolerance):
+                        raise ValueError('PPO saved stop value does not match replayed state')
+                    step['old_value'] = float(stop_value)
                 if step['status'] != 'executed' or face is None or not np.isfinite(values[face]):
                     continue
                 credit = float(values[face]); baseline = float(value_pred[face_to_node[face]]) if critic is not None else None

@@ -87,19 +87,38 @@ class TextureFacePolicy(SparseFacePolicy):
 
 
 class RankedTextureFacePolicy(TextureFacePolicy):
-    def __init__(self):
+    def __init__(self, stateful_stop=False):
         super().__init__()
-        self.stop_head = nn.Linear(1, 1)
+        self.stateful_stop = stateful_stop
+        self.stop_head = nn.Linear(67 if stateful_stop else 1, 1)
+        if stateful_stop:
+            self.stop_value_head = nn.Linear(67, 1)
         nn.init.zeros_(self.stop_head.weight)
         nn.init.constant_(self.stop_head.bias, -2.)
 
-    def stop_score(self, budget):
+    def stop_state(self, budget, hidden):
+        if hidden is None or hidden.ndim != 2 or hidden.shape[1] != 32:
+            raise ValueError('Stop state requires candidate embeddings with width 32')
+        n = len(hidden)
+        mean = hidden.mean(0) if n else hidden.new_zeros(32)
+        maximum = hidden.max(0).values if n else hidden.new_zeros(32)
+        extra = hidden.new_tensor([math.log1p(n), float(n == 0), float(budget)])
+        return torch.cat((mean, maximum, extra))
+
+    def stop_score(self, budget, hidden=None):
+        if self.stateful_stop:
+            return self.stop_head(self.stop_state(budget, hidden)).reshape(())
         return self.stop_head(torch.as_tensor(budget, dtype=torch.float32).reshape(1, 1)).reshape(())
+
+    def stop_value(self, budget, hidden):
+        if not self.stateful_stop:
+            raise ValueError('Legacy stop policy has no stop value head')
+        return self.stop_value_head(self.stop_state(budget, hidden)).reshape(())
 
 class RankedFFTFacePolicy(RankedTextureFacePolicy):
     """Same sparse actor architecture with explicitly incompatible FFT semantics."""
-    def __init__(self, detail=False, detail_window='same_face'):
-        super().__init__()
+    def __init__(self, detail=False, detail_window='same_face', stateful_stop=False):
+        super().__init__(stateful_stop=stateful_stop)
         self.fft_detail = detail
         self.detail_window = detail_window
         if detail:

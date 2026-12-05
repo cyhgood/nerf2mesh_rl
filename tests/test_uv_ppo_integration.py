@@ -781,6 +781,9 @@ class UVPPOTest(unittest.TestCase):
                 opt.refine_ppo_baseline = 'critic'
                 opt.refine_uv_alternate_steps, opt.refine_uv_pre_steps = 2, 1
                 opt.refine_uv_alternate_lr, opt.refine_uv_solver = .01, 'lbfgs'
+                if getattr(self, '_stateful_stop_test', False):
+                    opt.refine_rank_stop = True
+                    opt.refine_rank_stop_state = True
                 opt.refine_stop_after_round = stop
                 obj.uv_joint_initialization = {'version': 'test'}
                 def evaluate(data):
@@ -823,6 +826,10 @@ class UVPPOTest(unittest.TestCase):
                 self.assertEqual(len(transition['parent_face_id']), transition['faces_after'])
                 self.assertEqual(len(transition['reward']), transition['faces_before'])
             self.assertEqual(final['uv_state']['uv_faces'].shape, final['triangles'].shape)
+
+    def test_stateful_stop_trajectory_checkpoint_resume(self):
+        self._stateful_stop_test = True
+        self.test_lbfgs_ppo_trajectory_checkpoint_resume_and_rewards()
 
     def test_ppo_transaction_resume_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as root:

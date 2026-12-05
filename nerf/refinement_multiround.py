@@ -150,6 +150,12 @@ def face_policy_losses(policy, transitions, returns, baseline='none', scale='non
     return (losses, stats) if return_stats else losses
 
 
+def _stop_termination_reason(event, budget):
+    if event['stopped']:
+        return 'policy_stop'
+    return 'budget_exhausted' if event['added_faces'] >= budget else 'candidates_exhausted'
+
+
 def categorical_policy_losses(policy, transitions, returns, baseline='none', scale='none', clip=0.0):
     """Replay without-replacement categorical decisions using their exact denominators."""
     losses, stats = [], []
@@ -544,6 +550,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
     ppo_value_coef = getattr(opt, 'refine_ppo_value_coef', .5)
     ppo_entropy_coef = getattr(opt, 'refine_ppo_entropy_coef', .01)
     allow_stop = getattr(opt, 'refine_rank_stop', False)
+    stateful_stop = getattr(opt, 'refine_rank_stop_state', False)
+    if stateful_stop and (not allow_stop or not ppo_enabled):
+        raise ValueError('Candidate-summary stop requires --refine_rank_stop and PPO')
     min_area = getattr(opt, 'refine_min_face_area', 1e-12)
     ema_beta = getattr(opt, 'refine_gradient_ema_beta', 0.9)
     warmup_steps = getattr(opt, 'refine_gradient_ema_warmup_steps', 0)
@@ -644,6 +653,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
             'common_owner': 'diagnostic only; old face must equal control face and parent of refined face',
             'cost': 'actual added faces charged once to executing edge requester',
             'interpretation': 'shared no-refinement control; simultaneous splits make face attribution approximate'}
+    if stateful_stop:
+        config['stop_policy_version'] = 'candidate_summary_v1'
     if ppo_enabled:
         init_path = getattr(opt, 'refine_ppo_init_actor', '')
         critic_init_path = getattr(opt, 'refine_ppo_init_critic', '')
@@ -683,7 +694,7 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                         'refine_fft_detail_window', 'refine_ppo_episodes_per_update', 'refine_ppo_episode_updates',
                         'stage1_uv_joint', 'stage1_uv_atlas_size', 'refine_stop_after_round', 'refine_uv_resume_audit',
                         'refine_paired_reward', 'refine_ppo_reward_source', 'refine_multiround_detail_weight',
-                        'refine_ppo_source_manifest', 'refine_record_dataset_provenance'}
+                        'refine_ppo_source_manifest', 'refine_record_dataset_provenance', 'refine_rank_stop_state'}
     config['options'] = {key: value for key, value in vars(opt).items() if key not in excluded_options}
     if episode is not None:
         config['episode_id'] = episode['id']
@@ -712,10 +723,10 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
         random.seed(opt.seed)
         np.random.seed(opt.seed)
     torch.manual_seed(opt.seed)
-    policy = (RankedTextureFacePolicy() if action_mode == 'categorical' else TextureFacePolicy()) if policy_type == 'gnn' else CandidatePolicy()
+    policy = (RankedTextureFacePolicy(stateful_stop=stateful_stop) if action_mode == 'categorical' else TextureFacePolicy()) if policy_type == 'gnn' else CandidatePolicy()
     if fft_mode:
         from nerf.refinement_gnn import RankedFFTFacePolicy
-        policy = RankedFFTFacePolicy(detail=fft_detail, detail_window=detail_window)
+        policy = RankedFFTFacePolicy(detail=fft_detail, detail_window=detail_window, stateful_stop=stateful_stop)
     critic = None
     if ppo_enabled:
         if ppo_baseline == 'critic':
@@ -737,6 +748,8 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                 raise ValueError('PPO actor initialization requires a compatible categorical texture GNN trajectory')
             if bool(source_config.get('allow_stop', False)) != bool(allow_stop):
                 raise ValueError('PPO actor source stop-action setting differs; match --refine_rank_stop to the source')
+            if bool(getattr(initial, 'stateful_stop', False)) != bool(stateful_stop):
+                raise ValueError('PPO actor stop policy version differs from this run')
             expected_settings = {'mode': candidate_mode, 'fraction': candidate_fraction, 'min_area': min_area,
                                  'ema_beta': ema_beta, 'area_fraction': area_fraction,
                                  'texture_fraction': texture_fraction,
@@ -1243,6 +1256,9 @@ def run_multiround(trainer, train_data, val_data, selection_views, evaluation_vi
                                       max_added_faces=opt.refine_face_budget, decision_fn=decisions)
         selection_seconds = selection_observation_seconds + time.perf_counter() - policy_start if short_comparison else None
         event = copy.deepcopy(model.refinement_event)
+        if stateful_stop:
+            event['termination_reason'] = _stop_termination_reason(event, opt.refine_face_budget)
+            event['remaining_budget'] = opt.refine_face_budget - event['added_faces']
         considered_count = event['considered_count']
         actions = decisions.actions
         parents = model.parent_face_id.cpu().numpy().copy()

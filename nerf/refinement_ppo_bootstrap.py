@@ -50,6 +50,7 @@ def _validate_short_initialization(opt):
                     'texture_fraction': getattr(opt, 'refine_texture_fraction', .1),
                     'self_loops': getattr(opt, 'refine_graph_self_loops', False)}
         if (bool(config.get('allow_stop', False)) != bool(getattr(opt, 'refine_rank_stop', False)) or
+                bool(getattr(actor, 'stateful_stop', False)) != bool(getattr(opt, 'refine_rank_stop_state', False)) or
                 any(actor.candidate_settings[key] != value for key, value in expected.items())):
             raise ValueError('Short PPO actor candidate, graph or stop settings differ from this run')
         critic_path = getattr(opt, 'refine_ppo_init_critic', '')

@@ -54,7 +54,8 @@ def load_episode_actor(trainer, episode_path, manifest_path, bootstrap_path):
             if graph.get('texture_feature_version') != FFT_CAPACITY_FEATURE_VERSION:
                 raise ValueError('Episode graph feature version mismatch')
             validate_fft_graph(graph, True, CAPACITY_WINDOW)
-    actor = RankedFFTFacePolicy(detail=True, detail_window=CAPACITY_WINDOW)
+    actor = RankedFFTFacePolicy(detail=True, detail_window=CAPACITY_WINDOW,
+                                stateful_stop=settings.get('refine_rank_stop_state', False))
     state = (campaign.get('policy_state') or {}).get('policy')
     if not isinstance(state, dict):
         raise ValueError('Completed episode campaign has no final actor')
