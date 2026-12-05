@@ -229,7 +229,7 @@ def rebake_uv_appearance(model, uv, corners, *, tiles=None):
     return vt, ft, new, {'rasterized_texels': int(mask.sum()), 'rasterized_faces': int(raster[0, ..., 3][mask].unique().numel())}
 
 
-def repair_uv_layout(trainer):
+def repair_uv_layout(trainer, *, local_only=False):
     model = trainer.model
     geometry = model.triangles.cpu().numpy()
     world = (model.vertices + model.vertices_offsets.detach()).cpu().numpy()
@@ -255,6 +255,8 @@ def repair_uv_layout(trainer):
              'area_3d': float(areas[i]) if np.isfinite(areas[i]) else None} for i in bad[:8]]}
         raise UVRepairError('Input geometry contains zero-area or nonfinite 3D faces; UV re-unwrap cannot repair geometry',
                             report)
+    if local_only and original_issue != 'uv_triangle_overlap':
+        raise UVRepairError('Local overlap repair requires an input whose safety issue is uv_triangle_overlap', report)
     if original_issue == 'uv_triangle_overlap':
         local = {}
         report['local_repair'] = local
@@ -272,6 +274,8 @@ def repair_uv_layout(trainer):
                         'atlas_optimizer_state': ATLAS_OPTIMIZER_RESET,
                         'appearance_transfer': 'resample both float tensors through source face UVs in reserved tiles; preserve other texels',
                         **bake}
+    if local_only:
+        raise UVRepairError('Local overlap repair could not produce a safe rebaked atlas', report)
     base = model.vertices.cpu().numpy()
     # Changing chart cost/surface used for charting can resolve a collapsed
     # parameterization without touching the actual geometry or thresholds.

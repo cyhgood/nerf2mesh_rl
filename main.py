@@ -33,6 +33,9 @@ if __name__ == '__main__':
     parser.add_argument('--stage1_full_report', action='store_true', help='record full Stage 1 test metrics and provenance')
     parser.add_argument('--stage1_uv_joint', action='store_true', help='experimental PPO joint UV atlas and geometry training')
     parser.add_argument('--stage1_uv_atlas_size', type=int, default=512)
+    parser.add_argument('--uv_bootstrap_repair_input', default='', help='provenance-enabled UV bootstrap to repair without PPO')
+    parser.add_argument('--uv_bootstrap_repair_output', default='', help='new directory for the repaired bootstrap and diagnostics')
+    parser.add_argument('--uv_bootstrap_repair_views', type=int, nargs='+', default=None, help='fixed validation views for repair render comparison')
     parser.add_argument('--stage1_short_compare', action='store_true', help='run the opt-in 6000-step validation-only comparison schedule')
     parser.add_argument('--stage1_recovery_checkpoint', type=str, default='', help='completed Stage 1 checkpoint to evaluate and export without training')
     parser.add_argument('--stage1_recovery_output', type=str, default='', help='new output directory for recovery evaluation and export')
@@ -266,6 +269,37 @@ if __name__ == '__main__':
     parser.add_argument('--max_spp', type=int, default=1, help="GUI rendering max sample per pixel")
 
     opt = parser.parse_args()
+    repair_mode = bool(opt.uv_bootstrap_repair_input)
+    repair_input_hash = None
+    if repair_mode:
+        if (not opt.uv_bootstrap_repair_output or not opt.uv_bootstrap_repair_views or
+                len(set(opt.uv_bootstrap_repair_views)) != len(opt.uv_bootstrap_repair_views) or
+                any(view < 0 for view in opt.uv_bootstrap_repair_views) or opt.stage != 1 or not opt.stage1_uv_joint or
+                opt.ckpt != 'scratch' or not opt.stage0_checkpoint or not opt.mesh or opt.bound > 1 or opt.ind_dim != 0 or
+                opt.O or opt.test or opt.gui or opt.refine or opt.refine_rl or opt.refine_multiround or opt.refine_multiround_resume or
+                opt.refine_experiment_steps or opt.refine_uv_short_eval or opt.refine_fft_short_eval or
+                opt.refine_uv_alternation_compare or opt.refine_uv_repair_initial or opt.refine_record_dataset_provenance or
+                opt.refine_ppo_source_manifest or opt.refine_ppo_init_actor or opt.refine_ppo_init_critic or
+                opt.refine_uv_alternate_steps or opt.refine_compare_random or opt.refine_rl_eval or opt.stage1_fixed_policy or
+                opt.stage1_full_report or opt.stage1_short_compare or
+                opt.stage1_recovery_checkpoint or opt.stage1_resume_checkpoint):
+            parser.error('Standalone UV bootstrap repair requires stage 1 joint UV, scratch, Stage 0, mesh, a new output directory, and fixed validation views; training and PPO modes are unavailable')
+        from nerf.refinement_rl import file_sha256
+        repair_input_hash = file_sha256(opt.uv_bootstrap_repair_input)
+        input_checkpoint = torch.load(opt.uv_bootstrap_repair_input, map_location='cpu')
+        if input_checkpoint.get('stage') != 1 or 'bootstrap_steps' not in input_checkpoint:
+            parser.error('Repair input must be a Stage 1 bootstrap checkpoint')
+        if opt.refine_ppo_bootstrap_steps and opt.refine_ppo_bootstrap_steps != input_checkpoint['bootstrap_steps']:
+            parser.error('Bootstrap warmup step count does not match the requested value')
+        opt.refine_ppo_bootstrap_steps = input_checkpoint['bootstrap_steps']
+        if os.path.lexists(opt.workspace) or os.path.lexists(opt.uv_bootstrap_repair_output):
+            parser.error('Standalone repair requires a new workspace and a new output directory')
+        workspace_path, repair_path = map(os.path.realpath, (opt.workspace, opt.uv_bootstrap_repair_output))
+        if os.path.commonpath([workspace_path, repair_path]) in (workspace_path, repair_path):
+            parser.error('Workspace and repair output must be separate directories')
+        del input_checkpoint
+    elif opt.uv_bootstrap_repair_output or opt.uv_bootstrap_repair_views:
+        parser.error('Repair output and views require --uv_bootstrap_repair_input')
     if opt.refine_uv_lbfgs_compare:
         if opt.refine_uv_rgb_compare:
             parser.error('Choose one UV comparison mode')
@@ -370,7 +404,7 @@ if __name__ == '__main__':
     if opt.refine_stop_after_round and (not opt.stage1_uv_joint or opt.refine_stop_after_round < 1 or
                                         opt.refine_stop_after_round >= opt.refine_multiround_horizon):
         parser.error('--refine_stop_after_round requires UV PPO and must be less than the horizon')
-    if opt.stage1_uv_joint and not opt.refine_uv_short_eval and (opt.stage != 1 or opt.refine_update_method != 'ppo' or not opt.refine_multiround or
+    if opt.stage1_uv_joint and not opt.refine_uv_short_eval and not repair_mode and (opt.stage != 1 or opt.refine_update_method != 'ppo' or not opt.refine_multiround or
                                not opt.refine_rl or opt.refine_mode != 'local' or opt.bound > 1 or opt.ind_dim != 0 or
                                opt.refine_ppo_bootstrap_steps < 1 or opt.stage1_short_compare or opt.ckpt != 'scratch' or
                                opt.stage1_uv_atlas_size < 2 or opt.refine_gradient_ema_warmup_steps != 0):
@@ -490,7 +524,7 @@ if __name__ == '__main__':
     seed_everything(opt.seed)
 
     asset_before_loading = None
-    if opt.refine_record_dataset_provenance and not opt.refine_multiround_resume:
+    if (opt.refine_record_dataset_provenance and not opt.refine_multiround_resume) or repair_mode:
         from nerf.stage0_initialization import sha256_file
         asset_before_loading = {'stage0_sha256': sha256_file(opt.stage0_checkpoint),
                                 'initial_mesh_sha256': sha256_file(opt.mesh)}
@@ -542,7 +576,7 @@ if __name__ == '__main__':
         optimizer = lambda model: torch.optim.Adam(model.get_params(opt.lr), eps=1e-15)
 
         source_before_loading = None
-        if opt.refine_record_dataset_provenance and not opt.refine_multiround_resume:
+        if (opt.refine_record_dataset_provenance and not opt.refine_multiround_resume) or repair_mode:
             from nerf.refinement_uv_sources import dataset_provenance
             source_before_loading = dataset_provenance(opt, opt.path)
         train_loader = NeRFDataset(opt, device=device, type=opt.train_split).dataloader()
@@ -569,7 +603,7 @@ if __name__ == '__main__':
                     (getattr(trainer, 'stage0_initialization', None) or {}).get('sha256') != asset_before_loading['stage0_sha256']):
                 raise ValueError('Stage 0 checkpoint or initial mesh changed during model loading')
             trainer._asset_provenance_on_load = asset_before_loading
-        if opt.stage1_uv_joint and not opt.refine_uv_short_eval and not opt.refine_multiround_resume:
+        if opt.stage1_uv_joint and not opt.refine_uv_short_eval and not opt.refine_multiround_resume and not repair_mode:
             from nerf.uv_refinement import initialize_uv_joint
             trainer.uv_joint_initialization = initialize_uv_joint(trainer.model, opt.stage1_uv_atlas_size)
             trainer.optimizer = trainer.optimizer_fn(trainer.model)
@@ -590,6 +624,13 @@ if __name__ == '__main__':
                 if dataset_provenance(opt, opt.path) != source_before_loading:
                     raise ValueError('Train/validation dataset files changed while loading')
                 trainer._dataset_provenance_on_load = source_before_loading
+
+            if repair_mode:
+                from nerf.refinement_uv_bootstrap_repair import run_bootstrap_repair
+                run_bootstrap_repair(trainer, valid_loader._data, opt.uv_bootstrap_repair_input,
+                                     opt.uv_bootstrap_repair_output, opt.uv_bootstrap_repair_views,
+                                     expected_input_sha256=repair_input_hash)
+                raise SystemExit(0)
 
             if opt.refine_uv_short_eval:
                 from nerf.refinement_uv_evaluation import run_uv_comparison
